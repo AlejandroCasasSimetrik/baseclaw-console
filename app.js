@@ -628,11 +628,7 @@ class ChatManager {
             title.textContent = `✓ Completed in ${duration} · ${stepCount} step${stepCount !== 1 ? 's' : ''}`;
         }
 
-        // Auto-collapse body so compact summary bar stays visible above the response
-        if (body) {
-            body.classList.add('thinking-steps__body--collapsed');
-        }
-        container.classList.remove('thinking-steps--expanded');
+        // Keep steps visible — user can manually collapse via header click
 
         // Click header to expand/collapse steps
         if (header) {

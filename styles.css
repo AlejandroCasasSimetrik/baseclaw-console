@@ -2281,8 +2281,6 @@ body {
   background: rgba(0, 0, 0, 0.2);
   border: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 6px;
-  max-height: 300px;
-  overflow-y: auto;
 }
 
 .thinking-step__output-content {
