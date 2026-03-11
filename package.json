@@ -1,0 +1,13 @@
+{
+  "name": "baseclaw-console",
+  "version": "0.1.0",
+  "description": "BaseClaw Testing Console — Web UI for the multi-agent system",
+  "type": "module",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^5.2.1"
+  }
+}

@@ -1,0 +1,3445 @@
+/**
+ * BaseClaw Testing Console — Client Application
+ *
+ * Manages: text chat, voice recording/playback, file attachments,
+ * live call (WebSocket), agent flow visualization, HITL, and health polling.
+ */
+
+// ═══════════════════════════════════════════════════════════
+// Configuration
+// ═══════════════════════════════════════════════════════════
+const API_BASE = window.__BASECLAW_API_URL || window.location.origin;
+const WS_BASE = API_BASE.replace(/^http/, 'ws');
+const HEALTH_POLL_INTERVAL = 10_000;
+const HITL_POLL_INTERVAL = 5_000;
+
+// Agent metadata
+const AGENTS = {
+    conversation: { color: '#3b82f6', emoji: '💬', label: 'Conversation' },
+    ideation: { color: '#a855f7', emoji: '💡', label: 'Ideation' },
+    planning: { color: '#10b981', emoji: '📋', label: 'Planning' },
+    execution: { color: '#f59e0b', emoji: '⚡', label: 'Execution' },
+    reviewer: { color: '#ef4444', emoji: '🔍', label: 'Reviewer' },
+};
+
+// ═══════════════════════════════════════════════════════════
+// Utility helpers
+// ═══════════════════════════════════════════════════════════
+function $(sel) { return document.querySelector(sel); }
+function $$(sel) { return document.querySelectorAll(sel); }
+function escapeHtml(str) {
+    const div = document.createElement('div');
+    div.textContent = str;
+    return div.innerHTML;
+}
+function formatTime(ms) {
+    const s = Math.floor(ms / 1000);
+    const m = Math.floor(s / 60);
+    return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+function now() { return new Date().toLocaleTimeString('en-US', { hour12: false }); }
+
+// ═══════════════════════════════════════════════════════════
+// Agent Flow Visualizer
+// ═══════════════════════════════════════════════════════════
+class AgentFlowVisualizer {
+    constructor(canvasId) {
+        this.canvas = document.getElementById('canvas-content') || document.getElementById(canvasId);
+        this.activeAgent = null;
+        this.routePath = [];
+        // Node layout: percentage-based for responsive scaling
+        this.nodeLayout = [
+            { id: 'conversation', px: 0.50, py: 0.14, color: AGENTS.conversation.color, label: 'Conversation' },
+            { id: 'ideation', px: 0.22, py: 0.38, color: AGENTS.ideation.color, label: 'Ideation' },
+            { id: 'planning', px: 0.78, py: 0.38, color: AGENTS.planning.color, label: 'Planning' },
+            { id: 'execution', px: 0.22, py: 0.65, color: AGENTS.execution.color, label: 'Execution' },
+            { id: 'reviewer', px: 0.78, py: 0.65, color: AGENTS.reviewer.color, label: 'Reviewer' },
+        ];
+        this.edges = [
+            ['conversation', 'ideation'], ['conversation', 'planning'],
+            ['conversation', 'execution'], ['conversation', 'reviewer'],
+            ['ideation', 'reviewer'], ['planning', 'reviewer'],
+            ['execution', 'reviewer'], ['reviewer', 'conversation'],
+            // Cross-agent routing
+            ['ideation', 'planning'], ['ideation', 'execution'],
+            ['planning', 'execution'], ['planning', 'ideation'],
+            ['execution', 'planning'], ['execution', 'ideation'],
+        ];
+        this.nodeEls = {};
+        this.panelEls = {};
+        this.availableSkills = {}; // agentId → [{id, name, description, category}]
+        this._expandedPanels = new Set(); // which panels are expanded
+        this.init();
+    }
+
+    init() {
+        // Edge SVG overlay
+        this.edgeSvgContainer = document.createElement('div');
+        this.edgeSvgContainer.className = 'canvas-edges';
+        this.edgeSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        this.edgeSvgContainer.appendChild(this.edgeSvg);
+        this.canvas.appendChild(this.edgeSvgContainer);
+
+        // Create HTML nodes
+        for (const node of this.nodeLayout) {
+            const el = document.createElement('div');
+            el.className = 'agent-html-node';
+            el.id = `node-${node.id}`;
+            el.innerHTML = `
+                <div class="agent-html-node__circle" style="color:${node.color};background:${node.color}"></div>
+                <div class="agent-html-node__label">${node.label}</div>
+            `;
+            this.canvas.appendChild(el);
+            this.nodeEls[node.id] = el;
+
+            // Click handler: open canvas drawer for this node
+            const circle = el.querySelector('.agent-html-node__circle');
+            circle.style.cursor = 'pointer';
+            circle.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (this.canvasDrawer) {
+                    this.canvasDrawer.open(node.id, { color: node.color, label: node.label });
+                }
+            });
+
+            // Context panel (floating, positioned by JS)
+            const panel = document.createElement('div');
+            panel.className = 'agent-context-panel';
+            panel.id = `ctx-${node.id}`;
+            panel.innerHTML = '<div class="agent-context-panel__empty" style="color:var(--text-muted);font-size:9px;">No context loaded</div>';
+            this.canvas.appendChild(panel);
+            this.panelEls[node.id] = panel;
+        }
+
+        // Route log (floating, bottom-left)
+        this.routeLogEl = document.createElement('div');
+        this.routeLogEl.className = 'route-log-float';
+        this.routeLogEl.innerHTML = '<div class="route-log-float__title">Routing History</div>';
+        this.routeLogEntries = document.createElement('div');
+        this.routeLogEl.appendChild(this.routeLogEntries);
+        this.canvas.appendChild(this.routeLogEl);
+
+        // Initial layout
+        this.layoutNodes();
+
+        // Responsive via ResizeObserver
+        this._ro = new ResizeObserver(() => this.layoutNodes());
+        this._ro.observe(this.canvas);
+
+        // Fetch all available skills per agent (for the skill explorer)
+        this._fetchAvailableSkills();
+    }
+
+    layoutNodes() {
+        const w = this.canvas.clientWidth;
+        const h = this.canvas.clientHeight;
+        if (!w || !h) return;
+
+        // Position nodes
+        const positions = {};
+        for (const node of this.nodeLayout) {
+            const el = this.nodeEls[node.id];
+            const cx = w * node.px;
+            const cy = h * node.py;
+            el.style.left = `${cx - 28}px`;
+            el.style.top = `${cy - 28}px`;
+            positions[node.id] = { x: cx, y: cy };
+
+            // Position context panel: offset to the right or left depending on position
+            const panel = this.panelEls[node.id];
+            if (node.px > 0.5) {
+                panel.style.left = `${cx + 55}px`;
+            } else if (node.px < 0.5) {
+                panel.style.left = `${cx - 190}px`;
+            } else {
+                panel.style.left = `${cx + 55}px`;
+            }
+            panel.style.top = `${cy - 10}px`;
+        }
+
+        // Draw edges
+        this.edgeSvg.innerHTML = '';
+        this.edgeSvg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+        for (const [fromId, toId] of this.edges) {
+            const from = positions[fromId];
+            const to = positions[toId];
+            if (!from || !to) continue;
+            const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+            line.setAttribute('x1', from.x);
+            line.setAttribute('y1', from.y);
+            line.setAttribute('x2', to.x);
+            line.setAttribute('y2', to.y);
+            line.setAttribute('stroke', 'rgba(255,255,255,0.06)');
+            line.setAttribute('stroke-width', '1');
+            line.id = `edge-${fromId}-${toId}`;
+            this.edgeSvg.appendChild(line);
+        }
+    }
+
+    highlightAgent(agentId) {
+        for (const node of this.nodeLayout) {
+            const el = this.nodeEls[node.id];
+            if (el) {
+                el.classList.remove('agent-html-node--active');
+                this.panelEls[node.id]?.classList.remove('agent-context-panel--active');
+            }
+        }
+        if (agentId && AGENTS[agentId]) {
+            const el = this.nodeEls[agentId];
+            if (el) {
+                el.classList.add('agent-html-node--active');
+                this.panelEls[agentId]?.classList.add('agent-context-panel--active');
+            }
+        }
+        this.activeAgent = agentId;
+    }
+
+    /** Update floating context panel for an agent */
+    updateContextPanel(agentId, ctx) {
+        const panel = this.panelEls[agentId];
+        if (!panel) return;
+        const sections = [];
+
+        // ── Skills: show active names as clickable tags ──
+        const available = this.availableSkills[agentId] || [];
+        const activeNames = (ctx.skills || []);
+        if (available.length > 0 || activeNames.length > 0) {
+            const totalCount = available.length || activeNames.length;
+            const loadedCount = activeNames.length;
+            // Show loaded skill names as tags
+            if (loadedCount > 0) {
+                const tags = activeNames.map(s => `<span class="agent-context-panel__tag agent-context-panel__tag--loaded">${escapeHtml(s)}</span>`).join('');
+                sections.push(`<div class="agent-context-panel__section agent-context-panel__tag--clickable" data-open-drawer="${agentId}" data-drawer-section="skills"><span class="agent-context-panel__icon">🎯</span><div class="agent-context-panel__items">${tags}</div></div>`);
+            } else {
+                sections.push(`<div class="agent-context-panel__section"><span class="agent-context-panel__icon">🎯</span><span class="agent-context-panel__tag agent-context-panel__tag--clickable" data-open-drawer="${agentId}" data-drawer-section="skills">${totalCount} skills</span></div>`);
+            }
+        }
+        // ── MCPs ──
+        if (ctx.mcps && ctx.mcps.length > 0) {
+            const tags = ctx.mcps.map(s => `<span class="agent-context-panel__tag agent-context-panel__tag--mcp">${escapeHtml(s)}</span>`).join('');
+            sections.push(`<div class="agent-context-panel__section agent-context-panel__tag--clickable" data-open-drawer="${agentId}" data-drawer-section="mcps"><span class="agent-context-panel__icon">🔌</span><div class="agent-context-panel__items">${tags}</div></div>`);
+        }
+        // ── RAG ──
+        if (ctx.ragChunks > 0) {
+            sections.push(`<div class="agent-context-panel__section"><span class="agent-context-panel__icon">📄</span><span class="agent-context-panel__tag agent-context-panel__tag--rag agent-context-panel__tag--clickable" data-open-drawer="${agentId}" data-drawer-section="rag">${ctx.ragChunks} RAG chunks</span></div>`);
+        }
+        // ── Memory: count-only badge ──
+        const memCount = (ctx.memoryEvents && ctx.memoryEvents.length) || ctx.memoryResults || 0;
+        if (memCount > 0) {
+            sections.push(`<div class="agent-context-panel__section"><span class="agent-context-panel__icon">🧠</span><span class="agent-context-panel__tag agent-context-panel__tag--memory agent-context-panel__tag--clickable" data-open-drawer="${agentId}" data-drawer-section="mem-working">${memCount} memories</span></div>`);
+        }
+
+        panel.innerHTML = sections.length > 0 ? sections.join('') : '<div style="color:var(--text-muted);font-size:9px;">No context loaded</div>';
+
+        // ── Click handlers: open drawer to relevant section ──
+        panel.querySelectorAll('[data-open-drawer]').forEach(el => {
+            el.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const aid = el.dataset.openDrawer;
+                const section = el.dataset.drawerSection;
+                if (this.canvasDrawer) {
+                    const node = this.nodeLayout.find(n => n.id === aid);
+                    if (node) {
+                        this.canvasDrawer.openToSection(aid, { color: node.color, label: node.label }, section);
+                    }
+                }
+            });
+        });
+    }
+
+    /** Render a compact human-readable summary for a memory event */
+    _renderMemoryDetail(mev) {
+        const d = mev.data || {};
+        let html = '<div class="memory-explorer__item-summary">';
+
+        if (mev.type === 'memory:working_loaded') {
+            const snap = d.snapshot || {};
+            const goal = snap.currentGoal || d.taskId || '—';
+            const tokens = d.tokenEstimate || snap.currentTokenEstimate || 0;
+            const budget = d.tokenBudget || snap.maxTokenBudget || 0;
+            const items = d.itemCount || (snap.ragResults?.length) || 0;
+            // Count sources
+            const ragResults = snap.ragResults || [];
+            const epCount = ragResults.filter(r => r.source === 'episodic').length;
+            const semCount = ragResults.filter(r => r.source?.startsWith('semantic')).length;
+            const ragCount = ragResults.filter(r => r.source?.startsWith('rag')).length;
+
+            html += `<div class="mem-summary__row"><span class="mem-summary__key">Goal</span><span class="mem-summary__val">${escapeHtml(goal.slice(0, 120))}</span></div>`;
+            html += `<div class="mem-summary__row"><span class="mem-summary__key">Items</span><span class="mem-summary__val">${items} loaded</span></div>`;
+            html += `<div class="mem-summary__row"><span class="mem-summary__key">Tokens</span><span class="mem-summary__val">${tokens.toLocaleString()} / ${budget.toLocaleString()}</span></div>`;
+            if (epCount || semCount || ragCount) {
+                html += `<div class="mem-summary__row"><span class="mem-summary__key">Sources</span><span class="mem-summary__val">`;
+                const parts = [];
+                if (epCount) parts.push(`${epCount} episodic`);
+                if (semCount) parts.push(`${semCount} semantic`);
+                if (ragCount) parts.push(`${ragCount} RAG`);
+                html += parts.join(' · ');
+                html += `</span></div>`;
+            }
+        } else if (mev.type === 'memory:semantic_query') {
+            html += `<div class="mem-summary__row"><span class="mem-summary__key">Namespace</span><span class="mem-summary__val">${escapeHtml(d.namespace || '—')}</span></div>`;
+            html += `<div class="mem-summary__row"><span class="mem-summary__key">Query</span><span class="mem-summary__val">${escapeHtml((d.querySummary || '—').slice(0, 100))}</span></div>`;
+            html += `<div class="mem-summary__row"><span class="mem-summary__key">Results</span><span class="mem-summary__val">${d.resultCount || 0} of ${d.topK || '?'} requested</span></div>`;
+            if (d.topScore != null) {
+                html += `<div class="mem-summary__row"><span class="mem-summary__key">Top score</span><span class="mem-summary__val">${d.topScore.toFixed(3)}</span></div>`;
+            }
+            if (d.latencyMs != null) {
+                html += `<div class="mem-summary__row"><span class="mem-summary__key">Latency</span><span class="mem-summary__val">${d.latencyMs}ms</span></div>`;
+            }
+        } else if (mev.type === 'memory:episode_written') {
+            html += `<div class="mem-summary__row"><span class="mem-summary__key">Task</span><span class="mem-summary__val">${escapeHtml((d.taskDescription || d.taskId || '—').slice(0, 120))}</span></div>`;
+            html += `<div class="mem-summary__row"><span class="mem-summary__key">Outcome</span><span class="mem-summary__val">${escapeHtml((d.outcome || '—').slice(0, 120))}</span></div>`;
+            if (d.toolCalls != null) {
+                html += `<div class="mem-summary__row"><span class="mem-summary__key">Tools</span><span class="mem-summary__val">${d.toolCalls} calls</span></div>`;
+            }
+        } else {
+            // Generic compact view — show only top-level keys, skip large nested objects
+            const compact = {};
+            for (const [k, v] of Object.entries(d)) {
+                if (typeof v === 'object' && v !== null) {
+                    compact[k] = Array.isArray(v) ? `[${v.length} items]` : '{…}';
+                } else {
+                    compact[k] = v;
+                }
+            }
+            html += `<pre class="memory-explorer__item-json">${escapeHtml(JSON.stringify(compact, null, 2))}</pre>`;
+        }
+
+        html += '</div>';
+        return html;
+    }
+
+    async _fetchAvailableSkills() {
+        const agentTypes = ['conversation', 'ideation', 'planning', 'execution', 'reviewer'];
+        for (const agentType of agentTypes) {
+            try {
+                const res = await fetch(`${API_BASE}/api/node/${agentType}/skills`);
+                if (res.ok) {
+                    const data = await res.json();
+                    const loaded = data.loaded || [];
+                    const available = data.available || [];
+                    // Store all skills (loaded + available) for the panel
+                    this.availableSkills[agentType] = [...loaded, ...available].map(s => ({
+                        id: s.id,
+                        name: s.name,
+                        description: s.description,
+                        category: s.category || 'builtin',
+                    }));
+                    // Populate agentContext with loaded skill names for canvas display
+                    if (window.__baseclaw?.inspector?.agentContext?.[agentType]) {
+                        window.__baseclaw.inspector.agentContext[agentType].skills = loaded.map(s => s.name);
+                        this.updateContextPanel(agentType, window.__baseclaw.inspector.agentContext[agentType]);
+                    }
+                }
+            } catch {
+                // Non-critical
+            }
+        }
+    }
+
+    addRouteEntry(agent, info, payload = null) {
+        const color = AGENTS[agent]?.color || '#64748b';
+        const label = AGENTS[agent]?.label || agent;
+        const entry = document.createElement('div');
+        entry.className = 'route-log__entry' + (payload ? ' route-log__entry--has-data' : '');
+        entry.innerHTML = `
+            <div class="route-log__entry-dot" style="background:${color}"></div>
+            <span>${label}${info ? ' — ' + escapeHtml(info) : ''}</span>
+            <span class="route-log__entry-time">${now()}</span>
+        `;
+        if (payload) {
+            entry._inspectorData = { node: agent, label, color, info, timestamp: now(), payload };
+            entry.addEventListener('click', () => {
+                if (window.__nodeInspector) window.__nodeInspector.open(entry._inspectorData);
+            });
+        }
+        this.routeLogEntries.prepend(entry);
+        while (this.routeLogEntries.children.length > 30) {
+            this.routeLogEntries.removeChild(this.routeLogEntries.lastChild);
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// Chat Manager
+// ═══════════════════════════════════════════════════════════
+class ChatManager {
+    constructor(flowViz) {
+        this.messagesEl = $('#chat-messages');
+        this.inputEl = $('#chat-input');
+        this.sendBtn = $('#btn-send');
+        this.emptyState = $('#empty-state');
+        this.flowViz = flowViz;
+        this.isProcessing = false;
+        this.pendingFiles = [];
+
+        this.inputEl.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                this.send();
+            }
+        });
+
+        // Auto-resize textarea
+        this.inputEl.addEventListener('input', () => {
+            this.inputEl.style.height = 'auto';
+            this.inputEl.style.height = Math.min(this.inputEl.scrollHeight, 120) + 'px';
+        });
+
+        this.sendBtn.addEventListener('click', () => this.send());
+
+        // Listen for RAG pipeline completion events (fired by InspectorManager via SSE)
+        this._ragLoadingEl = null;
+        this._ragTimerInterval = null;
+        document.addEventListener('rag-pipeline-complete', (e) => {
+            this._resolveRAGLoading(e.detail);
+        });
+    }
+
+    hideEmptyState() {
+        if (this.emptyState) {
+            this.emptyState.style.display = 'none';
+        }
+    }
+
+    addMessage(type, content, opts = {}) {
+        this.hideEmptyState();
+
+        const msg = document.createElement('div');
+        msg.className = `message message--${type}`;
+
+        let avatarContent = '';
+        if (type === 'user') {
+            avatarContent = '👤';
+        } else if (type === 'ai') {
+            const agent = opts.agent || 'conversation';
+            avatarContent = AGENTS[agent]?.emoji || '🤖';
+        }
+
+        let metaHtml = '';
+        if (type === 'ai' && opts.agent) {
+            const agentClass = `agent-${opts.agent}`;
+            const agentLabel = AGENTS[opts.agent]?.label || opts.agent;
+            metaHtml += `<span class="message__agent-badge ${agentClass}">${agentLabel}</span>`;
+        }
+        if (opts.durationMs) {
+            metaHtml += `<span>${opts.durationMs}ms</span>`;
+        }
+
+        let extraHtml = '';
+
+        // Audio player
+        if (opts.audioBase64 && opts.audioFormat) {
+            const mimeMap = { mp3: 'audio/mpeg', wav: 'audio/wav', webm: 'audio/webm', ogg: 'audio/ogg' };
+            const mime = mimeMap[opts.audioFormat] || 'audio/mpeg';
+            extraHtml += `
+                <div class="message__audio-player">
+                    <audio controls src="data:${mime};base64,${opts.audioBase64}"></audio>
+                </div>
+            `;
+        }
+
+        // File attachment display
+        if (opts.attachments && opts.attachments.length > 0) {
+            for (const file of opts.attachments) {
+                extraHtml += `
+                    <div class="message__attachment">
+                        <span class="message__attachment-icon">📄</span>
+                        <span>${escapeHtml(file.name)} (${formatFileSize(file.size)})</span>
+                    </div>
+                `;
+            }
+        }
+
+        if (type === 'system') {
+            msg.innerHTML = `
+                <div class="message__body">
+                    <div class="message__content">${escapeHtml(content)}</div>
+                </div>
+            `;
+        } else {
+            msg.innerHTML = `
+                <div class="message__avatar">${avatarContent}</div>
+                <div class="message__body">
+                    <div class="message__content">${formatMarkdown(content)}</div>
+                    ${extraHtml}
+                    ${metaHtml ? `<div class="message__meta">${metaHtml}</div>` : ''}
+                </div>
+            `;
+        }
+
+        this.messagesEl.appendChild(msg);
+        this.scrollToBottom();
+        return msg;
+    }
+
+    addTypingIndicator() {
+        this.hideEmptyState();
+        // Create a unique thinking steps container for this message
+        const container = document.createElement('div');
+        container.className = 'thinking-steps';
+        container.innerHTML = `
+            <div class="thinking-steps__header">
+                <div class="thinking-steps__spinner"></div>
+                <span class="thinking-steps__title">Thinking…</span>
+                <span class="thinking-steps__timer">0s</span>
+            </div>
+            <div class="thinking-steps__body"></div>
+        `;
+        this.messagesEl.appendChild(container);
+        this.scrollToBottom();
+
+        // Track active container (instance, not ID)
+        this._activeThinkingContainer = container;
+
+        // Start timer
+        const startTime = Date.now();
+        this._thinkingTimer = setInterval(() => {
+            const el = container.querySelector('.thinking-steps__timer');
+            if (el) el.textContent = `${((Date.now() - startTime) / 1000).toFixed(1)}s`;
+        }, 100);
+    }
+
+    addThinkingStep(data) {
+        const container = this._activeThinkingContainer;
+        if (!container) return;
+
+        const body = container.querySelector('.thinking-steps__body');
+        if (!body) return;
+
+        const agent = data.agent || data.node || 'unknown';
+        const agentInfo = AGENTS[agent] || { emoji: '⚙️', label: agent, color: '#666' };
+        const description = data.description || `Processing in ${agent}`;
+
+        // Build detail chips
+        const chips = [];
+        if (data.skills > 0) chips.push(`<span class="thinking-step__chip thinking-step__chip--skills">🧩 ${data.skills} skills</span>`);
+        if (data.memories > 0) chips.push(`<span class="thinking-step__chip thinking-step__chip--memory">🧠 ${data.memories} memories</span>`);
+        if (data.ragChunks > 0) chips.push(`<span class="thinking-step__chip thinking-step__chip--rag">📄 ${data.ragChunks} RAG chunks</span>`);
+
+        // Build review info if present
+        let reviewHtml = '';
+        const payload = data.payload || {};
+        if (payload.reviewerGateState?.active) {
+            const rs = payload.reviewerGateState;
+            reviewHtml = `<div class="thinking-step__review">Review round ${(rs.revisionCount || 0) + 1}</div>`;
+        }
+
+        // Extract agent output text from payload messages
+        let outputText = '';
+        if (payload.messages && Array.isArray(payload.messages)) {
+            for (const msg of payload.messages) {
+                const content = msg.content || '';
+                if (content && !content.startsWith('[Reviewer]')) {
+                    outputText = content;
+                }
+            }
+        }
+
+        // Build expandable output section
+        const hasOutput = outputText.length > 0;
+        const outputHtml = hasOutput
+            ? `<div class="thinking-step__output" style="display:none;">
+                <div class="thinking-step__output-content">${this._renderMarkdown(outputText)}</div>
+               </div>`
+            : '';
+
+        const step = document.createElement('div');
+        step.className = 'thinking-step' + (hasOutput ? ' thinking-step--expandable' : '');
+        step.style.borderLeftColor = agentInfo.color;
+        step.innerHTML = `
+            <div class="thinking-step__header">
+                <span class="thinking-step__agent" style="color: ${agentInfo.color}">${agentInfo.emoji} ${agentInfo.label}</span>
+                ${hasOutput ? '<span class="thinking-step__toggle">▸</span>' : ''}
+                <span class="thinking-step__time">${(data.timestamp / 1000).toFixed(1)}s</span>
+            </div>
+            <div class="thinking-step__description">${escapeHtml(description)}</div>
+            ${chips.length > 0 ? `<div class="thinking-step__chips">${chips.join('')}</div>` : ''}
+            ${reviewHtml}
+            ${outputHtml}
+        `;
+
+        // Make step clickable to expand/collapse output
+        if (hasOutput) {
+            const headerEl = step.querySelector('.thinking-step__header');
+            const outputEl = step.querySelector('.thinking-step__output');
+            const toggleEl = step.querySelector('.thinking-step__toggle');
+            headerEl.style.cursor = 'pointer';
+            headerEl.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const isHidden = outputEl.style.display === 'none';
+                outputEl.style.display = isHidden ? 'block' : 'none';
+                toggleEl.textContent = isHidden ? '▾' : '▸';
+                step.classList.toggle('thinking-step--expanded', isHidden);
+                this.scrollToBottom();
+            });
+        }
+
+        body.appendChild(step);
+
+        // Update header title to show current agent activity
+        const title = container.querySelector('.thinking-steps__title');
+        if (title) title.textContent = `${agentInfo.emoji} ${agentInfo.label}: ${description}`;
+
+        this.scrollToBottom();
+    }
+
+    /** Simple markdown-to-HTML for agent output (bold, headers, lists, code) */
+    _renderMarkdown(text) {
+        if (!text) return '';
+        return escapeHtml(text)
+            .replace(/^### (.+)$/gm, '<h4 style="margin:6px 0 2px;font-size:11px;color:var(--text-primary);">$1</h4>')
+            .replace(/^## (.+)$/gm, '<h3 style="margin:8px 0 3px;font-size:12px;color:var(--text-primary);">$1</h3>')
+            .replace(/^# (.+)$/gm, '<h3 style="margin:8px 0 3px;font-size:13px;color:var(--text-primary);">$1</h3>')
+            .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+            .replace(/`([^`]+)`/g, '<code style="background:rgba(255,255,255,0.06);padding:1px 4px;border-radius:3px;font-size:10px;">$1</code>')
+            .replace(/^- (.+)$/gm, '<div style="padding-left:10px;">• $1</div>')
+            .replace(/^\d+\. (.+)$/gm, '<div style="padding-left:10px;">$&</div>')
+            .replace(/\n/g, '<br>');
+    }
+
+    collapseThinkingSteps(durationMs) {
+        const container = this._activeThinkingContainer;
+        if (!container) return;
+
+        // Stop timer
+        if (this._thinkingTimer) {
+            clearInterval(this._thinkingTimer);
+            this._thinkingTimer = null;
+        }
+
+        // Make it visually complete
+        const header = container.querySelector('.thinking-steps__header');
+        const body = container.querySelector('.thinking-steps__body');
+        const spinner = container.querySelector('.thinking-steps__spinner');
+        const title = container.querySelector('.thinking-steps__title');
+        const timer = container.querySelector('.thinking-steps__timer');
+
+        // Replace spinner with checkmark (CSS handles via ::after)
+        if (spinner) {
+            spinner.classList.add('thinking-steps__spinner--done');
+        }
+        container.classList.add('thinking-steps--done');
+
+        // Update title to show completion
+        const stepCount = body ? body.querySelectorAll('.thinking-step').length : 0;
+        if (title) {
+            const duration = durationMs ? `${(durationMs / 1000).toFixed(1)}s` : (timer?.textContent || '');
+            title.textContent = `✓ Completed in ${duration} · ${stepCount} step${stepCount !== 1 ? 's' : ''}`;
+        }
+
+        // Auto-collapse body so compact summary bar stays visible above the response
+        if (body) {
+            body.classList.add('thinking-steps__body--collapsed');
+        }
+        container.classList.remove('thinking-steps--expanded');
+
+        // Click header to expand/collapse steps
+        if (header) {
+            header.style.cursor = 'pointer';
+            header.addEventListener('click', () => {
+                const isCollapsed = body?.classList.contains('thinking-steps__body--collapsed');
+                body?.classList.toggle('thinking-steps__body--collapsed');
+                container.classList.toggle('thinking-steps--expanded', isCollapsed);
+                this.scrollToBottom();
+            });
+        }
+
+        // Clear reference
+        this._activeThinkingContainer = null;
+    }
+
+    removeTypingIndicator() {
+        // Legacy — now handled by collapseThinkingSteps
+        const el = document.getElementById('typing-indicator');
+        if (el) el.remove();
+    }
+
+    scrollToBottom() {
+        requestAnimationFrame(() => {
+            this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
+        });
+    }
+
+    async send() {
+        const text = this.inputEl.value.trim();
+        if (!text && this.pendingFiles.length === 0) return;
+        if (this.isProcessing) return;
+
+        this.isProcessing = true;
+        this.sendBtn.disabled = true;
+
+        // Show user message
+        const attachments = [...this.pendingFiles];
+        this.addMessage('user', text || '(Voice/File message)', { attachments });
+
+        // Upload files first (fire-and-forget via /upload)
+        for (const file of attachments) {
+            this.uploadFile(file);
+        }
+        this.clearFiles();
+
+        // Clear input
+        this.inputEl.value = '';
+        this.inputEl.style.height = 'auto';
+
+        if (text) {
+            // Text chat — use SSE streaming for real-time agent flow
+            this.addTypingIndicator();
+            this.flowViz.highlightAgent('conversation');
+            this.flowViz.addRouteEntry('conversation', 'Processing request');
+
+            try {
+                const res = await fetch(`${API_BASE}/chat`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'text/event-stream',
+                    },
+                    body: JSON.stringify({ message: text }),
+                });
+
+                if (!res.ok) {
+                    this.removeTypingIndicator();
+                    const err = await res.json().catch(() => ({}));
+                    this.addMessage('system', `Error: ${err.error || res.statusText}`);
+                    this.isProcessing = false;
+                    this.sendBtn.disabled = false;
+                    return;
+                }
+
+                // Parse SSE stream
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+
+                    buffer += decoder.decode(value, { stream: true });
+
+                    // Process complete SSE messages
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop(); // Keep incomplete line in buffer
+
+                    let currentEvent = null;
+                    for (const line of lines) {
+                        if (line.startsWith('event: ')) {
+                            currentEvent = line.slice(7).trim();
+                        } else if (line.startsWith('data: ') && currentEvent) {
+                            try {
+                                const data = JSON.parse(line.slice(6));
+                                this.handleSSEEvent(currentEvent, data);
+                            } catch { }
+                            currentEvent = null;
+                        }
+                    }
+                }
+            } catch (err) {
+                this.removeTypingIndicator();
+                this.addMessage('system', `Network error: ${err.message}`);
+            }
+        }
+
+        this.isProcessing = false;
+        this.sendBtn.disabled = false;
+        this.inputEl.focus();
+    }
+
+    handleSSEEvent(event, data) {
+        if (event === 'node_start') {
+            // Real-time node transition — add thinking step + update canvas
+            const agent = data.agent || data.node;
+            this.flowViz.highlightAgent(agent);
+            this.flowViz.addRouteEntry(agent, `Active (${data.timestamp}ms)`, data.payload || null);
+
+            // Track the real specialist (not reviewer)
+            if (agent && agent !== 'conversation' && agent !== 'reviewer') {
+                this._lastSpecialist = agent;
+            }
+
+            // Add step to thinking UI
+            this.addThinkingStep(data);
+        } else if (event === 'done') {
+            // Collapse thinking steps and show final response
+            this.collapseThinkingSteps(data.durationMs);
+            this.removeTypingIndicator();
+
+            // Use tracked specialist, fall back to server's agent
+            const agent = this._lastSpecialist || data.agent || 'conversation';
+            this._lastSpecialist = null;
+
+            this.flowViz.highlightAgent(agent);
+            this.flowViz.addRouteEntry(agent, `Responded in ${data.durationMs}ms`);
+
+            this.addMessage('ai', data.response, {
+                agent,
+                durationMs: data.durationMs,
+            });
+        } else if (event === 'error') {
+            this.collapseThinkingSteps();
+            this.removeTypingIndicator();
+            this._lastSpecialist = null;
+            this.addMessage('system', `Error: ${data.error}`);
+        }
+    }
+
+    async uploadFile(file) {
+        const formData = new FormData();
+        formData.append('file', file);
+        try {
+            const res = await fetch(`${API_BASE}/upload`, { method: 'POST', body: formData });
+            const data = await res.json();
+            if (data.accepted) {
+                this._showRAGLoading(file.name);
+            } else {
+                this.addMessage('system', `📄 File "${file.name}" upload failed`);
+            }
+        } catch (err) {
+            this.addMessage('system', `📄 File upload failed: ${err.message}`);
+        }
+    }
+
+    _showRAGLoading(filename) {
+        this.hideEmptyState();
+
+        // Remove any existing RAG loading indicator
+        this._resolveRAGLoading(null);
+
+        const msg = document.createElement('div');
+        msg.className = 'message message--system rag-loading';
+        msg.id = 'rag-loading-indicator';
+
+        const startTime = Date.now();
+        msg.innerHTML = `
+            <div class="rag-loading__content">
+                <div class="rag-loading__spinner"></div>
+                <div class="rag-loading__text">
+                    <div class="rag-loading__title">Processing "${escapeHtml(filename)}"</div>
+                    <div class="rag-loading__subtitle">Parsing → Chunking → Embedding → Indexing</div>
+                    <div class="rag-loading__timer" id="rag-timer">0s elapsed</div>
+                </div>
+            </div>
+            <div class="rag-loading__progress"><div class="rag-loading__progress-bar"></div></div>
+        `;
+
+        this.messagesEl.appendChild(msg);
+        this.scrollToBottom();
+        this._ragLoadingEl = msg;
+
+        // Update elapsed timer every second
+        this._ragTimerInterval = setInterval(() => {
+            const timerEl = document.getElementById('rag-timer');
+            if (timerEl) {
+                const elapsed = Math.round((Date.now() - startTime) / 1000);
+                timerEl.textContent = `${elapsed}s elapsed`;
+            }
+        }, 1000);
+    }
+
+    _resolveRAGLoading(detail) {
+        if (this._ragTimerInterval) {
+            clearInterval(this._ragTimerInterval);
+            this._ragTimerInterval = null;
+        }
+
+        const loadingEl = this._ragLoadingEl || document.getElementById('rag-loading-indicator');
+        if (loadingEl) {
+            if (detail) {
+                // Replace loading with final status
+                loadingEl.classList.remove('rag-loading');
+                loadingEl.classList.add('rag-loaded');
+                loadingEl.innerHTML = `
+                    <div class="message__content">📄 ${escapeHtml(detail)}</div>
+                `;
+            } else {
+                loadingEl.remove();
+            }
+            this._ragLoadingEl = null;
+        } else if (detail) {
+            // No loading indicator found — just append the message
+            this.addMessage('system', `📄 ${detail}`);
+        }
+    }
+
+    addFiles(fileList) {
+        for (const file of fileList) {
+            this.pendingFiles.push(file);
+        }
+        this.renderFilePreview();
+    }
+
+    removeFile(index) {
+        this.pendingFiles.splice(index, 1);
+        this.renderFilePreview();
+    }
+
+    clearFiles() {
+        this.pendingFiles = [];
+        this.renderFilePreview();
+    }
+
+    renderFilePreview() {
+        const strip = $('#file-preview-strip');
+        strip.innerHTML = '';
+        if (this.pendingFiles.length > 0) {
+            strip.classList.add('has-files');
+            this.pendingFiles.forEach((file, idx) => {
+                const item = document.createElement('div');
+                item.className = 'file-preview-item';
+                item.innerHTML = `
+                    📄 ${escapeHtml(file.name)} (${formatFileSize(file.size)})
+                    <button class="file-preview-item__remove" data-index="${idx}">✕</button>
+                `;
+                strip.appendChild(item);
+            });
+            // Bind remove buttons
+            strip.querySelectorAll('.file-preview-item__remove').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    this.removeFile(parseInt(btn.dataset.index));
+                });
+            });
+        } else {
+            strip.classList.remove('has-files');
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// Voice Recorder
+// ═══════════════════════════════════════════════════════════
+class VoiceRecorder {
+    constructor(chat, flowViz) {
+        this.chat = chat;
+        this.flowViz = flowViz;
+        this.mediaRecorder = null;
+        this.audioChunks = [];
+        this.isRecording = false;
+        this.btn = $('#btn-voice');
+
+        this.btn.addEventListener('click', () => this.toggle());
+    }
+
+    async toggle() {
+        if (this.isRecording) {
+            this.stop();
+        } else {
+            await this.start();
+        }
+    }
+
+    async start() {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            // Prefer webm for broad compatibility
+            const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+                ? 'audio/webm;codecs=opus'
+                : 'audio/webm';
+
+            this.mediaRecorder = new MediaRecorder(stream, { mimeType });
+            this.audioChunks = [];
+
+            this.mediaRecorder.ondataavailable = (e) => {
+                if (e.data.size > 0) this.audioChunks.push(e.data);
+            };
+
+            this.mediaRecorder.onstop = () => {
+                stream.getTracks().forEach(t => t.stop());
+                this.sendAudio();
+            };
+
+            this.mediaRecorder.start();
+            this.isRecording = true;
+            this.btn.classList.add('btn-icon--recording');
+            this.btn.dataset.tooltip = 'Stop recording';
+        } catch (err) {
+            this.chat.addMessage('system', `Microphone access denied: ${err.message}`);
+        }
+    }
+
+    stop() {
+        if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
+            this.mediaRecorder.stop();
+        }
+        this.isRecording = false;
+        this.btn.classList.remove('btn-icon--recording');
+        this.btn.dataset.tooltip = 'Record voice message';
+    }
+
+    async sendAudio() {
+        if (this.audioChunks.length === 0) return;
+
+        const blob = new Blob(this.audioChunks, { type: 'audio/webm' });
+        this.chat.addMessage('user', '🎤 Voice message sent…');
+        this.chat.addTypingIndicator();
+        this.flowViz.highlightAgent('conversation');
+        this.flowViz.addRouteEntry('conversation', 'Processing voice input');
+
+        const formData = new FormData();
+        formData.append('audio', blob, 'recording.webm');
+
+        try {
+            const res = await fetch(`${API_BASE}/voice`, { method: 'POST', body: formData });
+
+            this.chat.removeTypingIndicator();
+
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                this.chat.addMessage('system', `Voice error: ${err.error || res.statusText}`);
+                return;
+            }
+
+            const data = await res.json();
+
+            // Show transcription
+            if (data.transcription) {
+                this.chat.addMessage('system', `📝 Transcription: "${data.transcription}"`);
+            }
+
+            // Show response
+            this.chat.addMessage('ai', data.response, {
+                agent: 'conversation',
+                durationMs: data.durationMs,
+                audioBase64: data.audio?.audio,
+                audioFormat: data.audio?.format,
+            });
+
+            this.flowViz.addRouteEntry('conversation', `Voice responded in ${data.durationMs}ms`);
+        } catch (err) {
+            this.chat.removeTypingIndicator();
+            this.chat.addMessage('system', `Voice network error: ${err.message}`);
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// File Attacher
+// ═══════════════════════════════════════════════════════════
+class FileAttacher {
+    constructor(chat) {
+        this.chat = chat;
+        this.fileInput = $('#file-input');
+        this.attachBtn = $('#btn-attach');
+        this.dragOverlay = $('#drag-overlay');
+
+        this.attachBtn.addEventListener('click', () => this.fileInput.click());
+        this.fileInput.addEventListener('change', () => {
+            if (this.fileInput.files.length > 0) {
+                this.chat.addFiles(this.fileInput.files);
+                this.fileInput.value = '';
+            }
+        });
+
+        // Drag and drop
+        let dragCounter = 0;
+        document.addEventListener('dragenter', (e) => {
+            e.preventDefault();
+            dragCounter++;
+            this.dragOverlay.classList.add('drag-overlay--active');
+        });
+
+        document.addEventListener('dragleave', (e) => {
+            e.preventDefault();
+            dragCounter--;
+            if (dragCounter <= 0) {
+                dragCounter = 0;
+                this.dragOverlay.classList.remove('drag-overlay--active');
+            }
+        });
+
+        document.addEventListener('dragover', (e) => e.preventDefault());
+
+        document.addEventListener('drop', (e) => {
+            e.preventDefault();
+            dragCounter = 0;
+            this.dragOverlay.classList.remove('drag-overlay--active');
+            if (e.dataTransfer.files.length > 0) {
+                this.chat.addFiles(e.dataTransfer.files);
+            }
+        });
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// Live Call Manager (WebSocket)
+// ═══════════════════════════════════════════════════════════
+class LiveCallManager {
+    constructor(chat, flowViz) {
+        this.chat = chat;
+        this.flowViz = flowViz;
+        this.ws = null;
+        this.mediaRecorder = null;
+        this.stream = null;
+        this.isActive = false;
+        this.isMuted = false;
+        this.startTime = 0;
+        this.timerInterval = null;
+        this.waveformBars = [];
+
+        this.callBtn = $('#btn-call');
+        this.overlay = $('#call-overlay');
+        this.endBtn = $('#btn-call-end');
+        this.muteBtn = $('#btn-call-mute');
+        this.statusEl = $('#call-status');
+        this.timerEl = $('#call-timer');
+        this.avatarEl = $('#call-avatar');
+        this.waveformEl = $('#call-waveform');
+
+        this.callBtn.addEventListener('click', () => this.startCall());
+        this.endBtn.addEventListener('click', () => this.endCall());
+        this.muteBtn.addEventListener('click', () => this.toggleMute());
+
+        // Populate waveform bars
+        for (let i = 0; i < 20; i++) {
+            const bar = document.createElement('div');
+            bar.className = 'call-card__waveform-bar';
+            this.waveformEl.appendChild(bar);
+            this.waveformBars.push(bar);
+        }
+    }
+
+    async startCall() {
+        if (this.isActive) return;
+
+        try {
+            this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (err) {
+            this.chat.addMessage('system', `Microphone access denied: ${err.message}`);
+            return;
+        }
+
+        this.isActive = true;
+        this.overlay.classList.add('call-overlay--active');
+        this.callBtn.classList.add('btn-icon--active');
+        this.statusEl.textContent = 'Connecting…';
+        this.startTime = Date.now();
+        this.startTimer();
+
+        // Connect WebSocket
+        this.ws = new WebSocket(`${WS_BASE}/ws/voice-call`);
+        this.ws.binaryType = 'arraybuffer';
+
+        this.ws.onopen = () => {
+            this.statusEl.textContent = 'Connected — speak now';
+            this.chat.addMessage('system', '📞 Live call started');
+            this.flowViz.addRouteEntry('conversation', 'Live call connected');
+            this.startStreaming();
+        };
+
+        this.ws.onmessage = (event) => {
+            this.handleWSMessage(event);
+        };
+
+        this.ws.onerror = () => {
+            this.statusEl.textContent = 'Connection error';
+        };
+
+        this.ws.onclose = () => {
+            if (this.isActive) {
+                this.statusEl.textContent = 'Disconnected';
+                setTimeout(() => this.endCall(), 1000);
+            }
+        };
+    }
+
+    startStreaming() {
+        if (!this.stream) return;
+
+        const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+            ? 'audio/webm;codecs=opus'
+            : 'audio/webm';
+
+        this.mediaRecorder = new MediaRecorder(this.stream, { mimeType });
+
+        this.mediaRecorder.ondataavailable = (e) => {
+            if (e.data.size > 0 && this.ws && this.ws.readyState === WebSocket.OPEN && !this.isMuted) {
+                e.data.arrayBuffer().then(buffer => {
+                    this.ws.send(buffer);
+                });
+            }
+        };
+
+        // Send audio chunks every 2 seconds for turn-based processing
+        this.mediaRecorder.start(2000);
+        this.animateWaveform();
+    }
+
+    handleWSMessage(event) {
+        if (typeof event.data === 'string') {
+            // JSON control message
+            try {
+                const msg = JSON.parse(event.data);
+                if (msg.type === 'transcription') {
+                    this.chat.addMessage('system', `📝 You said: "${msg.text}"`);
+                } else if (msg.type === 'response') {
+                    this.chat.addMessage('ai', msg.text, { agent: msg.agent || 'conversation' });
+                    this.flowViz.highlightAgent(msg.agent || 'conversation');
+                    this.flowViz.addRouteEntry(msg.agent || 'conversation', 'Live call response');
+                } else if (msg.type === 'status') {
+                    this.statusEl.textContent = msg.text;
+                } else if (msg.type === 'speaking') {
+                    this.avatarEl.classList.add('call-card__avatar--speaking');
+                    this.statusEl.textContent = 'Agent speaking…';
+                } else if (msg.type === 'listening') {
+                    this.avatarEl.classList.remove('call-card__avatar--speaking');
+                    this.statusEl.textContent = 'Listening…';
+                }
+            } catch { }
+        } else {
+            // Binary audio response — play it
+            const blob = new Blob([event.data], { type: 'audio/mp3' });
+            const url = URL.createObjectURL(blob);
+            const audio = new Audio(url);
+            audio.onended = () => URL.revokeObjectURL(url);
+            audio.play().catch(() => { });
+            this.avatarEl.classList.add('call-card__avatar--speaking');
+            audio.onended = () => {
+                this.avatarEl.classList.remove('call-card__avatar--speaking');
+                URL.revokeObjectURL(url);
+            };
+        }
+    }
+
+    toggleMute() {
+        this.isMuted = !this.isMuted;
+        this.muteBtn.classList.toggle('btn-call-mute--muted', this.isMuted);
+        this.muteBtn.innerHTML = this.isMuted ? '🔇' : '🔊';
+        this.statusEl.textContent = this.isMuted ? 'Muted' : 'Listening…';
+    }
+
+    endCall() {
+        this.isActive = false;
+
+        if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+            this.mediaRecorder.stop();
+        }
+        if (this.stream) {
+            this.stream.getTracks().forEach(t => t.stop());
+            this.stream = null;
+        }
+        if (this.ws) {
+            this.ws.close();
+            this.ws = null;
+        }
+
+        this.overlay.classList.remove('call-overlay--active');
+        this.callBtn.classList.remove('btn-icon--active');
+        this.stopTimer();
+        this.isMuted = false;
+        this.muteBtn.classList.remove('btn-call-mute--muted');
+        this.muteBtn.innerHTML = '🔇';
+
+        this.chat.addMessage('system', `📞 Live call ended (${this.timerEl.textContent})`);
+        this.flowViz.addRouteEntry('conversation', 'Live call ended');
+    }
+
+    startTimer() {
+        this.timerEl.textContent = '00:00';
+        this.timerInterval = setInterval(() => {
+            this.timerEl.textContent = formatTime(Date.now() - this.startTime);
+        }, 1000);
+    }
+
+    stopTimer() {
+        if (this.timerInterval) {
+            clearInterval(this.timerInterval);
+            this.timerInterval = null;
+        }
+    }
+
+    animateWaveform() {
+        if (!this.isActive) return;
+        for (const bar of this.waveformBars) {
+            const height = this.isMuted ? 4 : (Math.random() * 32 + 4);
+            bar.style.height = height + 'px';
+        }
+        requestAnimationFrame(() => {
+            setTimeout(() => this.animateWaveform(), 100);
+        });
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// HITL Panel
+// ═══════════════════════════════════════════════════════════
+class HITLPanel {
+    constructor() {
+        this.card = $('#hitl-card');
+        this.cardTitle = $('#hitl-card-title');
+        this.cardDetail = $('#hitl-card-detail');
+        this.form = $('#hitl-respond-form');
+        this.input = $('#hitl-input');
+        this.respondBtn = $('#btn-hitl-respond');
+        this.topDot = $('#status-dot-hitl');
+        this.topLabel = $('#status-label-hitl');
+
+        this.respondBtn.addEventListener('click', () => this.respond());
+
+        this.startPolling();
+    }
+
+    startPolling() {
+        this.poll();
+        setInterval(() => this.poll(), HITL_POLL_INTERVAL);
+    }
+
+    async poll() {
+        try {
+            const res = await fetch(`${API_BASE}/hitl/status`);
+            if (!res.ok) return;
+            const data = await res.json();
+            this.update(data);
+        } catch { }
+    }
+
+    update(data) {
+        if (data.pending) {
+            this.card.classList.add('hitl-status-card--pending');
+            this.cardTitle.textContent = '⚠️ HITL Request Pending';
+            this.cardDetail.innerHTML = `
+                <strong>Reason:</strong> ${escapeHtml(data.request?.reason || 'Unknown')}<br>
+                <strong>Created:</strong> ${data.request?.createdAt || '—'}<br>
+                <strong>Pause:</strong> ${data.pauseDurationMs ? formatTime(data.pauseDurationMs) : '—'}
+                ${data.formatted ? `<br><br>${escapeHtml(data.formatted)}` : ''}
+            `;
+            this.form.style.display = 'flex';
+
+            this.topDot.className = 'status-dot status-dot--warn status-dot--pulse';
+            this.topLabel.textContent = 'HITL: pending';
+        } else {
+            this.card.classList.remove('hitl-status-card--pending');
+            this.cardTitle.textContent = 'HITL Status';
+            this.cardDetail.textContent = `State: ${data.state || 'idle'} — No pending requests.`;
+            this.form.style.display = 'none';
+
+            this.topDot.className = 'status-dot status-dot--ok';
+            this.topLabel.textContent = `HITL: ${data.state || 'idle'}`;
+        }
+    }
+
+    async respond() {
+        const text = this.input.value.trim();
+        if (!text) return;
+
+        try {
+            const res = await fetch(`${API_BASE}/hitl/respond`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ userInput: text }),
+            });
+            const data = await res.json();
+            this.input.value = '';
+            this.poll();
+        } catch { }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// Health Poller
+// ═══════════════════════════════════════════════════════════
+class HealthPoller {
+    constructor() {
+        this.connDot = $('#status-dot-connection');
+        this.connLabel = $('#status-label-connection');
+        this.skillsLabel = $('#status-label-skills');
+        this.mcpLabel = $('#status-label-mcp');
+        this.heartbeatLabel = $('#status-label-heartbeat');
+
+        this.systemGrid = $('#health-system');
+        this.voiceGrid = $('#health-voice');
+        this.heartbeatGrid = $('#health-heartbeat');
+        this.hitlGrid = $('#health-hitl');
+
+        this.startPolling();
+    }
+
+    startPolling() {
+        this.poll();
+        setInterval(() => this.poll(), HEALTH_POLL_INTERVAL);
+    }
+
+    async poll() {
+        try {
+            const res = await fetch(`${API_BASE}/health`);
+            if (!res.ok) throw new Error(res.statusText);
+            const data = await res.json();
+            this.update(data);
+        } catch (err) {
+            this.connDot.className = 'status-dot status-dot--error';
+            this.connLabel.textContent = 'Disconnected';
+        }
+    }
+
+    update(data) {
+        // Status bar
+        this.connDot.className = 'status-dot status-dot--ok';
+        this.connLabel.textContent = 'Connected';
+        this.skillsLabel.textContent = `${data.skills ?? '—'} skills`;
+        this.mcpLabel.textContent = `${data.mcpServers ?? '—'} MCP`;
+        this.heartbeatLabel.textContent = data.heartbeat?.running ? `fires: ${data.heartbeat.fireCount}` : 'stopped';
+
+        // Health panel grids
+        this.renderGrid(this.systemGrid, {
+            'Status': data.status,
+            'Timestamp': new Date(data.timestamp).toLocaleTimeString(),
+            'Skills': data.skills,
+            'MCP Servers': data.mcpServers,
+        });
+
+        this.renderGrid(this.voiceGrid, {
+            'STT Provider': data.voice?.sttProvider || '—',
+            'TTS Enabled': data.voice?.ttsEnabled ? 'Yes' : 'No',
+        });
+
+        this.renderGrid(this.heartbeatGrid, {
+            'Running': data.heartbeat?.running ? '✅' : '❌',
+            'Fire Count': data.heartbeat?.fireCount ?? '—',
+            'Tasks Done': data.heartbeat?.tasksExecuted ?? '—',
+            'Last Fire': data.heartbeat?.lastFireTime
+                ? new Date(data.heartbeat.lastFireTime).toLocaleTimeString()
+                : '—',
+        });
+
+        this.renderGrid(this.hitlGrid, {
+            'State': data.hitl?.state || 'idle',
+            'Pending': data.hitl?.pending ? '⚠️ Yes' : 'No',
+        });
+    }
+
+    renderGrid(el, data) {
+        el.innerHTML = Object.entries(data).map(([k, v]) => `
+            <div class="health-card__label">${k}</div>
+            <div class="health-card__value">${v}</div>
+        `).join('');
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// Sidebar Tabs
+// ═══════════════════════════════════════════════════════════
+// Sidebar tabs removed — unified dashboard layout, no tab switching needed
+
+// ═══════════════════════════════════════════════════════════
+// Helpers
+// ═══════════════════════════════════════════════════════════
+function formatFileSize(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+function formatMarkdown(text) {
+    // Minimal markdown: code blocks, inline code, bold, italic, links
+    let html = escapeHtml(text);
+
+    // Code blocks
+    html = html.replace(/```(\w*)\n([\s\S]*?)```/g, '<pre><code>$2</code></pre>');
+    // Inline code
+    html = html.replace(/`([^`]+)`/g, '<code style="background:rgba(255,255,255,0.08);padding:1px 4px;border-radius:3px;font-family:var(--font-mono);font-size:12px;">$1</code>');
+    // Bold
+    html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    // Italic
+    html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
+    // Line breaks
+    html = html.replace(/\n/g, '<br>');
+
+    return html;
+}
+
+// ═══════════════════════════════════════════════════════════
+// Canvas Drawer — Right-side panel within canvas for node inspection
+// ═══════════════════════════════════════════════════════════
+class CanvasDrawer {
+    constructor() {
+        this.drawer = $('#canvas-drawer');
+        this.titleEl = $('#drawer-title');
+        this.dotEl = $('#drawer-dot');
+        this.contentEl = $('#drawer-content');
+        this.closeBtn = $('#btn-drawer-close');
+        this.ragOverlay = $('#rag-overlay');
+        this.ragOverlayContent = $('#rag-overlay-content');
+        this.ragOverlayClose = $('#btn-rag-overlay-close');
+        this.ingestionEl = $('#ingestion-indicator');
+        this.ingestionLabel = $('#ingestion-label');
+        this.ingestionFill = $('#ingestion-fill');
+        this.isOpen = false;
+        this.currentAgent = null;
+        this.currentData = null;
+        this._expandedSkills = new Set(); // skillId → expanded detail
+        this._expandedSections = new Set(['skills']); // default expanded
+        this._expandedMCPs = new Set();
+
+        this.closeBtn.addEventListener('click', () => this.close());
+        this.ragOverlayClose.addEventListener('click', () => this.closeRAGOverlay());
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                if (this.ragOverlay.style.display !== 'none') this.closeRAGOverlay();
+                else if (this.isOpen) this.close();
+            }
+        });
+
+        // ── Drag-to-resize handle ──────────────────────────
+        const resizeHandle = document.createElement('div');
+        resizeHandle.className = 'canvas-drawer__resize-handle';
+        this.drawer.prepend(resizeHandle);
+
+        let isResizing = false;
+        let startX = 0;
+        let startWidth = 0;
+
+        resizeHandle.addEventListener('mousedown', (e) => {
+            isResizing = true;
+            startX = e.clientX;
+            startWidth = this.drawer.offsetWidth;
+            document.body.style.cursor = 'col-resize';
+            document.body.style.userSelect = 'none';
+            e.preventDefault();
+        });
+
+        document.addEventListener('mousemove', (e) => {
+            if (!isResizing) return;
+            const delta = startX - e.clientX; // dragging left = wider
+            const newWidth = Math.min(700, Math.max(260, startWidth + delta));
+            this.drawer.style.width = newWidth + 'px';
+        });
+
+        document.addEventListener('mouseup', () => {
+            if (isResizing) {
+                isResizing = false;
+                document.body.style.cursor = '';
+                document.body.style.userSelect = '';
+            }
+        });
+    }
+
+    async open(agentId, agentConfig) {
+        this.currentAgent = agentId;
+        this.dotEl.style.background = agentConfig.color;
+        this.titleEl.textContent = agentConfig.label;
+        this.isOpen = true;
+        this.drawer.classList.add('canvas-drawer--open');
+
+        // Fetch data for this agent
+        await this.fetchAndRender(agentId);
+    }
+
+    /** Open drawer and scroll to a specific section */
+    async openToSection(agentId, agentConfig, sectionId) {
+        if (this.currentAgent !== agentId || !this.isOpen) {
+            await this.open(agentId, agentConfig);
+        }
+        // Expand the target section
+        this._expandedSections.add(sectionId);
+        this.render();
+        // Scroll to section after render
+        requestAnimationFrame(() => {
+            const sectionEl = this.contentEl.querySelector(`[data-section="${sectionId}"]`);
+            if (sectionEl) {
+                sectionEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+        });
+    }
+
+    close() {
+        this.isOpen = false;
+        this.currentAgent = null;
+        this.drawer.classList.remove('canvas-drawer--open');
+    }
+
+    async fetchAndRender(agentId) {
+        this.contentEl.innerHTML = '<div style="padding:16px;color:var(--text-muted);font-size:11px;">Loading…</div>';
+
+        const [skillsRes, mcpsRes, workingRes, episodicRes, semanticRes] = await Promise.all([
+            fetch(`${API_BASE}/api/node/${agentId}/skills`).then(r => r.json()).catch(() => null),
+            fetch(`${API_BASE}/api/node/${agentId}/mcps`).then(r => r.json()).catch(() => null),
+            fetch(`${API_BASE}/api/node/${agentId}/memory/working`).then(r => r.json()).catch(() => null),
+            fetch(`${API_BASE}/api/node/${agentId}/memory/episodic?limit=10`).then(r => r.json()).catch(() => null),
+            fetch(`${API_BASE}/api/node/${agentId}/memory/semantic`).then(r => r.json()).catch(() => null),
+        ]);
+
+        this.currentData = {
+            skills: skillsRes,
+            mcps: mcpsRes,
+            working: workingRes,
+            episodic: episodicRes,
+            semantic: semanticRes,
+        };
+        this.render();
+    }
+
+    render() {
+        if (!this.currentData) return;
+        const { skills, mcps } = this.currentData;
+        let html = '';
+
+        // ── Skills Section ──
+        html += this._renderSection('skills', '🎯 Skills', this._renderSkillsBody(skills));
+        // ── MCPs Section ──
+        html += this._renderSection('mcps', '🔌 MCPs', this._renderMCPsBody(mcps));
+        // ── RAG Section ──
+        html += this._renderSection('rag', '📄 RAG Context', this._renderRAGBody());
+        // ── Memory Sections (Level 2) ──
+        html += this._renderMemorySection('mem-working', '⚡ Working Memory', 'yellow', this._renderWorkingMemoryBody());
+        html += this._renderMemorySection('mem-episodic', '📖 Episodic Memory', 'blue', this._renderEpisodicMemoryBody());
+        html += this._renderMemorySection('mem-semantic', '🧠 Semantic Memory', 'green', this._renderSemanticMemoryBody());
+
+        this.contentEl.innerHTML = html;
+        this._attachEventListeners();
+    }
+
+    _renderSection(id, title, bodyHtml) {
+        const isExpanded = this._expandedSections.has(id);
+        const count = this._getSectionCount(id);
+        return `
+            <div class="drawer-section ${isExpanded ? 'drawer-section--expanded' : ''}" data-section="${id}">
+                <div class="drawer-section__header" data-section-toggle="${id}">
+                    <div class="drawer-section__title">
+                        ${title}
+                        <span class="drawer-section__count">${count}</span>
+                    </div>
+                    <span class="drawer-section__toggle">▶</span>
+                </div>
+                <div class="drawer-section__body">${bodyHtml}</div>
+            </div>
+        `;
+    }
+
+    _renderMemorySection(id, title, color, bodyHtml) {
+        const isExpanded = this._expandedSections.has(id);
+        const count = this._getSectionCount(id);
+        return `
+            <div class="drawer-section drawer-section--level2 ${isExpanded ? 'drawer-section--expanded' : ''}" data-section="${id}">
+                <div class="drawer-section__header" data-section-toggle="${id}">
+                    <div class="drawer-section__title">
+                        <span class="drawer-section__dot drawer-section__dot--${color}"></span>
+                        ${title}
+                        <span class="drawer-section__count">${count}</span>
+                    </div>
+                    <span class="drawer-section__toggle">▶</span>
+                </div>
+                <div class="drawer-section__body">${bodyHtml}</div>
+            </div>
+        `;
+    }
+
+    _getSectionCount(id) {
+        if (!this.currentData) return '';
+        if (id === 'skills') {
+            const s = this.currentData.skills;
+            if (!s) return '0';
+            return `${(s.loaded || []).length}/${s.totalAvailable || 0}`;
+        }
+        if (id === 'mcps') {
+            const m = this.currentData.mcps;
+            return m ? `${(m.servers || []).length}` : '0';
+        }
+        if (id === 'rag') return '';
+        if (id === 'mem-working') {
+            const w = this.currentData.working;
+            return w?.status === 'active' ? 'active' : 'idle';
+        }
+        if (id === 'mem-episodic') {
+            const e = this.currentData.episodic;
+            return e?.total != null ? `${e.total}` : '';
+        }
+        if (id === 'mem-semantic') {
+            const s = this.currentData.semantic;
+            return s?.totalQueries != null ? `${s.totalQueries} queries` : '';
+        }
+        return '';
+    }
+
+    _renderSkillsBody(skills) {
+        if (!skills) return '<div style="color:var(--text-muted);font-size:10px;">No skill data available</div>';
+
+        let html = '';
+
+        // Loaded skills
+        if (skills.loaded && skills.loaded.length > 0) {
+            html += '<div style="margin-bottom:6px;font-size:9px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.5px;">Loaded</div>';
+            html += '<div class="skill-pills">';
+            for (const skill of skills.loaded) {
+                const scoreText = skill.relevanceScore !== null ? skill.relevanceScore.toFixed(2) : '';
+                html += `
+                    <div class="skill-pill skill-pill--loaded" data-skill-id="${escapeHtml(skill.id)}" title="${escapeHtml(skill.description)}">
+                        <span class="skill-pill__dot"></span>
+                        ${escapeHtml(skill.name)}
+                        ${scoreText ? `<span class="skill-pill__score">${scoreText}</span>` : ''}
+                    </div>
+                `;
+            }
+            html += '</div>';
+
+            // Expanded details for loaded skills
+            for (const skill of skills.loaded) {
+                if (this._expandedSkills.has(skill.id)) {
+                    html += this._renderSkillDetail(skill);
+                }
+            }
+        }
+
+        // Available (not loaded) skills
+        if (skills.available && skills.available.length > 0) {
+            html += '<div style="margin-top:8px;margin-bottom:6px;font-size:9px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.5px;">Available</div>';
+            html += '<div class="skill-pills">';
+            for (const skill of skills.available) {
+                html += `
+                    <div class="skill-pill skill-pill--available" data-skill-id="${escapeHtml(skill.id)}" title="${escapeHtml(skill.description || '')}">
+                        <span class="skill-pill__dot"></span>
+                        ${escapeHtml(skill.name)}
+                    </div>
+                `;
+            }
+            html += '</div>';
+
+            // Expanded details for available skills
+            for (const skill of skills.available) {
+                if (this._expandedSkills.has(skill.id)) {
+                    html += this._renderSkillDetail(skill);
+                }
+            }
+        }
+
+        // Recent events timeline
+        if (skills.recentEvents && skills.recentEvents.length > 0) {
+            html += '<div style="margin-top:10px;margin-bottom:4px;font-size:9px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.5px;">Recent Activity</div>';
+            html += '<div style="max-height:100px;overflow-y:auto;">';
+            for (const ev of skills.recentEvents.slice(0, 8)) {
+                const time = new Date(ev.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                const icon = ev.type === 'skill:loaded' ? '🟢' : ev.type === 'skill:unloaded' ? '⚫' : '📊';
+                const score = ev.relevanceScore !== undefined ? ` (${ev.relevanceScore.toFixed(2)})` : '';
+                html += `<div style="font-size:9px;padding:2px 0;display:flex;gap:4px;align-items:center;color:var(--text-muted);">
+                    <span style="flex-shrink:0">${icon}</span>
+                    <span style="font-family:var(--font-mono);flex-shrink:0">${time}</span>
+                    <span style="color:var(--text-secondary)">${escapeHtml(ev.skillName || ev.skillId)}${score}</span>
+                </div>`;
+            }
+            html += '</div>';
+        }
+
+        return html;
+    }
+
+    _renderSkillDetail(skill) {
+        return `
+            <div class="skill-pill-detail" data-detail-for="${escapeHtml(skill.id)}">
+                <div class="skill-pill-detail__desc">${escapeHtml(skill.description || 'No description')}</div>
+                <div class="skill-pill-detail__meta">
+                    <span>📦 ${escapeHtml(skill.category || 'builtin')}</span>
+                    ${skill.loadCount ? `<span>🔄 ${skill.loadCount}×</span>` : ''}
+                    ${skill.lastLoaded ? `<span>🕐 ${new Date(skill.lastLoaded).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>` : ''}
+                    ${skill.skipReason ? `<span style="color:var(--accent-warning);">⏭ ${escapeHtml(skill.skipReason)}</span>` : ''}
+                </div>
+            </div>
+        `;
+    }
+
+    _renderMCPsBody(mcps) {
+        if (!mcps || !mcps.servers || mcps.servers.length === 0) {
+            return '<div style="color:var(--text-muted);font-size:10px;">No MCP servers attached</div>';
+        }
+
+        let html = '';
+        for (const server of mcps.servers) {
+            const isExpanded = this._expandedMCPs.has(server.id);
+            html += `
+                <div class="mcp-card ${isExpanded ? 'mcp-card--expanded' : ''}" data-mcp-id="${escapeHtml(server.id)}">
+                    <div class="mcp-card__header">
+                        <div class="mcp-card__name">
+                            <span class="mcp-card__status-dot"></span>
+                            ${escapeHtml(server.name)}
+                        </div>
+                        <div class="mcp-card__badges">
+                            <span class="mcp-card__badge mcp-card__badge--transport">${escapeHtml(server.transport || 'stdio')}</span>
+                        </div>
+                    </div>
+                    ${server.description ? `<div style="font-size:9px;color:var(--text-muted);margin-top:4px;">${escapeHtml(server.description)}</div>` : ''}
+                    <div class="mcp-card__tools">
+                        <div style="font-size:9px;color:var(--text-muted);font-style:italic;">Tools discovered at runtime</div>
+                    </div>
+                </div>
+            `;
+        }
+
+        // Recent tool calls
+        if (mcps.recentToolCalls && mcps.recentToolCalls.length > 0) {
+            html += '<div style="margin-top:8px;margin-bottom:4px;font-size:9px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.5px;">Recent Tool Calls</div>';
+            html += '<div class="mcp-call-log">';
+            for (const call of mcps.recentToolCalls) {
+                const time = new Date(call.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+                html += `
+                    <div class="mcp-call-entry">
+                        <span class="mcp-call-entry__status ${call.success ? 'mcp-call-entry__status--ok' : 'mcp-call-entry__status--err'}"></span>
+                        <span class="mcp-call-entry__time">${time}</span>
+                        <span class="mcp-call-entry__tool">${escapeHtml(call.toolName)}</span>
+                        <span class="mcp-call-entry__latency">${call.latencyMs}ms</span>
+                    </div>
+                `;
+            }
+            html += '</div>';
+        }
+
+        return html;
+    }
+
+    _renderRAGBody() {
+        // RAG data is primarily real-time via SSE; show what we have from context
+        const agentCtx = window.__baseclaw?.inspector?.agentContext?.[this.currentAgent];
+        const ragChunks = agentCtx?.ragChunks || 0;
+
+        if (ragChunks === 0) {
+            return '<div style="color:var(--text-muted);font-size:10px;">No RAG context loaded. Upload a document to populate.</div>';
+        }
+
+        return `
+            <div class="rag-source">
+                <div class="rag-source__header">
+                    <div class="rag-source__name">📄 Uploaded Documents</div>
+                    <div class="rag-source__chunks">${ragChunks} chunks</div>
+                </div>
+            </div>
+            <div style="font-size:9px;color:var(--text-muted);margin-top:4px;">
+                RAG chunks are loaded into all active agents. Upload documents via the 📎 button.
+            </div>
+
+        `;
+    }
+
+    _renderWorkingMemoryBody() {
+        const d = this.currentData?.working;
+        if (!d) return '<div style="color:var(--text-muted);font-size:10px;">No working memory data.</div>';
+
+        if (d.status === 'idle' || !d.workingMemory) {
+            return '<div class="mem-idle-badge">Working Memory cleared — idle</div>';
+        }
+
+        const wm = d.workingMemory;
+        const pct = wm.tokenUsage?.percentage || 0;
+        const barColor = pct > 80 ? '#ef4444' : pct > 50 ? '#f59e0b' : '#22c55e';
+
+        let html = '';
+
+        // Task & goal
+        html += `<div class="mem-row"><span class="mem-label">Task:</span> ${escapeHtml(wm.taskDescription || '—')}</div>`;
+        html += `<div class="mem-row"><span class="mem-label">Goal:</span> ${escapeHtml(wm.currentGoal || '—')}</div>`;
+
+        // Token usage bar
+        html += `
+            <div class="mem-token-bar">
+                <div class="mem-token-bar__label">Tokens: ${(wm.tokenUsage?.current || 0).toLocaleString()} / ${(wm.tokenUsage?.max || 0).toLocaleString()} (${pct}%)</div>
+                <div class="mem-token-bar__track">
+                    <div class="mem-token-bar__fill" style="width:${pct}%;background:${barColor}"></div>
+                </div>
+            </div>
+        `;
+
+        // RAG items — just count + sources
+        if (wm.ragResults && wm.ragResults.length > 0) {
+            const sources = [...new Set(wm.ragResults.map(r => r.source || 'unknown'))];
+            html += `<div class="mem-row"><span class="mem-label">Context:</span> ${wm.ragResults.length} items from ${sources.join(', ')}</div>`;
+        }
+
+        return html;
+    }
+
+    _renderEpisodicMemoryBody() {
+        const d = this.currentData?.episodic;
+        if (!d) return '<div style="color:var(--text-muted);font-size:10px;">No episodic data.</div>';
+
+        if (!d.episodes || d.episodes.length === 0) {
+            return '<div style="color:var(--text-muted);font-size:10px;">No episodes recorded yet.</div>';
+        }
+
+        let html = `<div style="font-size:9px;color:var(--text-muted);margin-bottom:6px;">${d.total} total episodes</div>`;
+        html += '<div class="memory-episodes">';
+        for (const ep of d.episodes) {
+            const time = ep.createdAt ? new Date(ep.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+            const date = ep.createdAt ? new Date(ep.createdAt).toLocaleDateString([], { month: 'short', day: 'numeric' }) : '';
+            const epId = ep.id || `ep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            html += `
+                <div class="mem-episode-row" data-ep-id="${escapeHtml(epId)}" style="cursor:pointer;padding:6px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:6px;">
+                        <div style="font-size:10px;color:var(--text-primary);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml((ep.taskDescription || '—').slice(0, 80))}</div>
+                        <span style="font-size:9px;color:var(--text-muted);white-space:nowrap;">${date} ${time} ▸</span>
+                    </div>
+                    <div class="mem-episode-detail" id="ep-detail-${escapeHtml(epId)}" style="display:none;margin-top:6px;padding:8px;background:rgba(0,0,0,0.25);border-radius:6px;border:1px solid rgba(255,255,255,0.06);">
+                        <div style="font-size:9px;color:var(--text-muted);text-transform:uppercase;margin-bottom:4px;letter-spacing:0.04em;">Task</div>
+                        <div style="font-size:10px;color:var(--text-primary);margin-bottom:8px;line-height:1.4;word-break:break-word;">${escapeHtml(ep.taskDescription || '—')}</div>
+                        <div style="font-size:9px;color:var(--text-muted);text-transform:uppercase;margin-bottom:4px;letter-spacing:0.04em;">Outcome</div>
+                        <div style="font-size:10px;color:var(--text-secondary);line-height:1.4;word-break:break-word;">${escapeHtml(ep.outcome || '—')}</div>
+                    </div>
+                </div>
+            `;
+        }
+        html += '</div>';
+
+        return html;
+    }
+
+    _renderSemanticMemoryBody() {
+        const d = this.currentData?.semantic;
+        if (!d) return '<div style="color:var(--text-muted);font-size:10px;">No semantic data.</div>';
+
+        let html = '';
+
+        // Recent queries — text + time
+        if (d.recentQueries && d.recentQueries.length > 0) {
+            html += `<div class="mem-subsection-title">Recent Queries (${d.recentQueries.length})</div>`;
+            html += d.recentQueries.slice(0, 10).map((q, idx) => {
+                const nsColor = q.namespace === 'knowledge' ? '#a78bfa' : '#60a5fa';
+                const nsLabel = q.namespace === 'knowledge' ? 'KNW' : 'RAG';
+                let resultsHtml = '';
+                if (q.results && q.results.length > 0) {
+                    resultsHtml = q.results.map(r => `
+                        <div style="padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                            <div style="font-size:10px;color:var(--text-primary);line-height:1.4;word-break:break-word;">${escapeHtml(r.content || '—')}</div>
+                            <div style="font-size:9px;color:var(--text-muted);margin-top:2px;">Score: ${(r.score * 100).toFixed(0)}% · ${escapeHtml(r.source || '')}</div>
+                        </div>
+                    `).join('');
+                } else {
+                    resultsHtml = '<div style="font-size:9px;color:var(--text-muted);">No results returned.</div>';
+                }
+                return `
+                <div class="sem-query-row" data-sem-idx="${idx}" style="cursor:pointer;padding:6px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                    <div style="display:flex;align-items:center;gap:6px;">
+                        <span style="font-size:8px;font-weight:600;padding:1px 5px;border-radius:3px;background:${nsColor};color:#000;letter-spacing:0.03em;">${nsLabel}</span>
+                        <span style="font-size:10px;color:var(--text-primary);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🔍 ${escapeHtml((q.query || '').slice(0, 60))}</span>
+                        <span style="font-size:9px;color:var(--text-muted);white-space:nowrap;">${q.resultCount} · ${q.latencyMs}ms ▸</span>
+                    </div>
+                    <div class="sem-query-detail" style="display:none;margin-top:6px;padding:8px;background:rgba(0,0,0,0.25);border-radius:6px;border:1px solid rgba(255,255,255,0.06);">
+                        <div style="font-size:9px;color:var(--text-muted);text-transform:uppercase;margin-bottom:4px;letter-spacing:0.04em;">Results (${q.resultCount})</div>
+                        ${resultsHtml}
+                    </div>
+                </div>
+            `}).join('');
+        } else {
+            html += '<div style="color:var(--text-muted);font-size:10px;margin:4px 0;">No semantic queries recorded.</div>';
+        }
+
+        // Query tool
+        html += `
+            <div class="mem-subsection-title" style="margin-top:8px;">Query Tool</div>
+            <div class="semantic-query-tool">
+                <div class="semantic-query-tool__input-group">
+                    <input type="text" id="mem-semantic-query-input" class="drawer-search-input" placeholder="Enter query…">
+                    <select id="mem-semantic-ns-select" class="drawer-select">
+                        <option value="rag">rag</option>
+                        <option value="knowledge">knowledge</option>
+                    </select>
+                    <input type="number" id="mem-semantic-topk" class="drawer-number-input" value="5" min="1" max="20" title="Top K">
+                    <button id="mem-semantic-query-btn" class="drawer-button">Query</button>
+                </div>
+                <div id="mem-semantic-query-results" class="semantic-query-results">
+                    <div style="color:var(--text-muted);font-size:10px;">Enter a query to search semantic memory.</div>
+                </div>
+            </div>
+        `;
+
+        return html;
+    }
+
+    _attachEventListeners() {
+        // Section toggle
+        this.contentEl.querySelectorAll('[data-section-toggle]').forEach(el => {
+            el.addEventListener('click', () => {
+                const id = el.dataset.sectionToggle;
+                if (this._expandedSections.has(id)) {
+                    this._expandedSections.delete(id);
+                } else {
+                    this._expandedSections.add(id);
+                }
+                this.render();
+            });
+        });
+
+        // Skill pill click → expand detail
+        this.contentEl.querySelectorAll('.skill-pill').forEach(el => {
+            el.addEventListener('click', () => {
+                const skillId = el.dataset.skillId;
+                if (this._expandedSkills.has(skillId)) {
+                    this._expandedSkills.delete(skillId);
+                } else {
+                    this._expandedSkills.add(skillId);
+                }
+                this.render();
+            });
+        });
+
+        // MCP card click → expand tools
+        this.contentEl.querySelectorAll('.mcp-card').forEach(el => {
+            el.addEventListener('click', () => {
+                const mcpId = el.dataset.mcpId;
+                if (this._expandedMCPs.has(mcpId)) {
+                    this._expandedMCPs.delete(mcpId);
+                } else {
+                    this._expandedMCPs.add(mcpId);
+                }
+                this.render();
+            });
+        });
+
+        // Episode row click → toggle detail pane
+        this.contentEl.querySelectorAll('.mem-episode-row[data-ep-id]').forEach(el => {
+            el.addEventListener('click', () => {
+                const detail = el.querySelector('.mem-episode-detail');
+                if (detail) {
+                    detail.style.display = detail.style.display === 'none' ? 'block' : 'none';
+                    // Toggle the arrow
+                    const arrow = el.querySelector('span:last-child');
+                    if (arrow && arrow.textContent.includes('▸')) {
+                        arrow.textContent = arrow.textContent.replace('▸', '▾');
+                    } else if (arrow && arrow.textContent.includes('▾')) {
+                        arrow.textContent = arrow.textContent.replace('▾', '▸');
+                    }
+                }
+            });
+        });
+
+        // Semantic query row click → toggle result detail
+        this.contentEl.querySelectorAll('.sem-query-row[data-sem-idx]').forEach(el => {
+            el.addEventListener('click', () => {
+                const detail = el.querySelector('.sem-query-detail');
+                if (detail) {
+                    detail.style.display = detail.style.display === 'none' ? 'block' : 'none';
+                    const arrow = el.querySelector('span:last-child');
+                    if (arrow && arrow.textContent.includes('▸')) {
+                        arrow.textContent = arrow.textContent.replace('▸', '▾');
+                    } else if (arrow && arrow.textContent.includes('▾')) {
+                        arrow.textContent = arrow.textContent.replace('▾', '▸');
+                    }
+                }
+            });
+        });
+
+        // Episodic search
+        const searchInput = this.contentEl.querySelector('#mem-episodic-search');
+        if (searchInput) {
+            searchInput.addEventListener('keydown', async (e) => {
+                if (e.key !== 'Enter') return;
+                const q = searchInput.value.trim();
+                if (!q || !this.currentAgent) return;
+                try {
+                    const res = await fetch(`${API_BASE}/api/node/${this.currentAgent}/memory/episodic/search?q=${encodeURIComponent(q)}`);
+                    const data = await res.json();
+                    this.currentData.episodic = { ...this.currentData.episodic, episodes: data.episodes, total: data.total, searchQuery: q };
+                    this.render();
+                } catch { /* ignore */ }
+            });
+        }
+
+        // Semantic query tool
+        const queryBtn = this.contentEl.querySelector('#mem-semantic-query-btn');
+        if (queryBtn) {
+            queryBtn.addEventListener('click', async () => {
+                const queryInput = this.contentEl.querySelector('#mem-semantic-query-input');
+                const nsSelect = this.contentEl.querySelector('#mem-semantic-ns-select');
+                const topKInput = this.contentEl.querySelector('#mem-semantic-topk');
+                const resultsContainer = this.contentEl.querySelector('#mem-semantic-query-results');
+                if (!queryInput || !nsSelect || !resultsContainer || !this.currentAgent) return;
+
+                const q = queryInput.value.trim();
+                if (!q) return;
+
+                resultsContainer.innerHTML = '<div style="color:var(--text-muted);font-size:10px;">Querying…</div>';
+                queryBtn.disabled = true;
+
+                try {
+                    const res = await fetch(`${API_BASE}/api/node/${this.currentAgent}/memory/semantic/query`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            query: q,
+                            namespace: nsSelect.value,
+                            topK: parseInt(topKInput?.value || '5'),
+                        }),
+                    });
+                    const data = await res.json();
+
+                    if (data.error) {
+                        resultsContainer.innerHTML = `<div style="color:#ef4444;font-size:10px;">${data.error}: ${data.message || ''}</div>`;
+                        return;
+                    }
+
+                    if (!data.results || data.results.length === 0) {
+                        resultsContainer.innerHTML = '<div style="color:var(--text-muted);font-size:10px;">No results found.</div>';
+                        return;
+                    }
+
+                    resultsContainer.innerHTML = data.results.map((r, i) => `
+                        <div class="mem-query-result">
+                            <div class="mem-query-result__score">#${i + 1} · ${(r.score * 100).toFixed(1)}%</div>
+                            <div class="mem-query-result__content">${escapeHtml((r.content || '').slice(0, 200))}${(r.content || '').length > 200 ? '…' : ''}</div>
+                        </div>
+                    `).join('');
+                } catch (err) {
+                    resultsContainer.innerHTML = `<div style="color:#ef4444;font-size:10px;">Error: ${err.message}</div>`;
+                } finally {
+                    queryBtn.disabled = false;
+                }
+            });
+        }
+
+
+    }
+
+    // Called by InspectorManager when skills change via SSE
+    onSkillEvent(agentType, eventType) {
+        if (this.isOpen && this.currentAgent === agentType) {
+            // Re-fetch and re-render the drawer
+            this.fetchAndRender(agentType);
+        }
+    }
+
+    // ── RAG Overlay ──
+    showRAGOverlay(nodeEl, ragChunks) {
+        const rect = nodeEl.getBoundingClientRect();
+        const canvasRect = document.getElementById('canvas-area').getBoundingClientRect();
+
+        this.ragOverlay.style.left = (rect.left - canvasRect.left + rect.width + 10) + 'px';
+        this.ragOverlay.style.top = (rect.top - canvasRect.top) + 'px';
+        this.ragOverlay.style.display = '';
+
+        this.ragOverlayContent.innerHTML = ragChunks > 0
+            ? `<div class="rag-source">
+                <div class="rag-source__header">
+                    <div class="rag-source__name">📄 RAG Chunks</div>
+                    <div class="rag-source__chunks">${ragChunks} indexed</div>
+                </div>
+               </div>
+               <div style="font-size:9px;color:var(--text-muted);margin-top:4px;">
+                Chunks are loaded from uploaded documents and queried per agent activation.
+               </div>`
+            : '<div style="color:var(--text-muted);font-size:10px;">No RAG chunks indexed yet.</div>';
+    }
+
+    closeRAGOverlay() {
+        this.ragOverlay.style.display = 'none';
+    }
+
+    // ── Ingestion Indicator ──
+    showIngestion(filename) {
+        this.ingestionEl.style.display = '';
+        this.ingestionLabel.textContent = `📥 ${filename} — Parsing…`;
+        this.ingestionFill.style.width = '10%';
+    }
+
+    updateIngestion(stage, filename, progress) {
+        if (!this.ingestionEl || this.ingestionEl.style.display === 'none') return;
+        const stages = { parsing: 20, chunking: 50, embedding: 80, stored: 100 };
+        this.ingestionLabel.textContent = `📥 ${filename} — ${stage}`;
+        this.ingestionFill.style.width = (stages[stage.toLowerCase()] || progress || 50) + '%';
+    }
+
+    completeIngestion(filename, chunkCount) {
+        this.ingestionLabel.textContent = `✅ ${filename} — ${chunkCount} chunks stored`;
+        this.ingestionFill.style.width = '100%';
+        setTimeout(() => {
+            this.ingestionEl.style.display = 'none';
+            this.ingestionFill.style.width = '0%';
+        }, 3000);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// Node Inspector — Detail panel for routing transitions
+// ═══════════════════════════════════════════════════════════
+class NodeInspector {
+    constructor() {
+        this.overlay = $('#node-inspector-overlay');
+        this.titleEl = $('#inspector-title');
+        this.dotEl = $('#inspector-dot');
+        this.metaEl = $('#inspector-meta');
+        this.contentEl = $('#inspector-content');
+        this.closeBtn = $('#btn-inspector-close');
+        this.treeBtnEl = $('#btn-view-tree');
+        this.jsonBtnEl = $('#btn-view-json');
+        this.currentData = null;
+        this.currentView = 'tree';
+
+        this.closeBtn.addEventListener('click', () => this.close());
+        this.overlay.addEventListener('click', (e) => {
+            if (e.target === this.overlay) this.close();
+        });
+
+        this.treeBtnEl.addEventListener('click', () => this.setView('tree'));
+        this.jsonBtnEl.addEventListener('click', () => this.setView('json'));
+
+        // ESC to close
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && this.overlay.classList.contains('node-inspector-overlay--active')) {
+                this.close();
+            }
+        });
+    }
+
+    open(data) {
+        this.currentData = data;
+        this.overlay.classList.add('node-inspector-overlay--active');
+
+        // Header
+        this.dotEl.style.background = data.color;
+        this.titleEl.textContent = `${data.label} — ${data.info}`;
+
+        // Meta bar
+        const payload = data.payload || {};
+        this.metaEl.innerHTML = `
+            <div class="node-inspector-panel__meta-item">
+                <span class="node-inspector-panel__meta-label">Node:</span>
+                <span class="node-inspector-panel__meta-value">${escapeHtml(data.node)}</span>
+            </div>
+            <div class="node-inspector-panel__meta-item">
+                <span class="node-inspector-panel__meta-label">Agent:</span>
+                <span class="node-inspector-panel__meta-value">${escapeHtml(payload.currentAgent || data.node)}</span>
+            </div>
+            <div class="node-inspector-panel__meta-item">
+                <span class="node-inspector-panel__meta-label">Phase:</span>
+                <span class="node-inspector-panel__meta-value">${escapeHtml(payload.phase || '—')}</span>
+            </div>
+            <div class="node-inspector-panel__meta-item">
+                <span class="node-inspector-panel__meta-label">Time:</span>
+                <span class="node-inspector-panel__meta-value">${escapeHtml(data.timestamp)}</span>
+            </div>
+        `;
+
+        this.renderView();
+    }
+
+    close() {
+        this.overlay.classList.remove('node-inspector-overlay--active');
+    }
+
+    setView(view) {
+        this.currentView = view;
+        this.treeBtnEl.classList.toggle('node-inspector-panel__view-btn--active', view === 'tree');
+        this.jsonBtnEl.classList.toggle('node-inspector-panel__view-btn--active', view === 'json');
+        this.renderView();
+    }
+
+    renderView() {
+        if (!this.currentData) return;
+
+        if (this.currentView === 'json') {
+            this.contentEl.innerHTML = `<div class="inspector-json">${this.syntaxHighlight(this.currentData.payload)}</div>`;
+        } else {
+            this.contentEl.innerHTML = '';
+            const tree = this.buildTree(this.currentData.payload, '', true);
+            this.contentEl.appendChild(tree);
+        }
+    }
+
+    // Syntax-highlighted JSON
+    syntaxHighlight(obj) {
+        const json = JSON.stringify(obj, null, 2);
+        return json.replace(
+            /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
+            (match) => {
+                let cls = 'json-number';
+                if (/^"/.test(match)) {
+                    cls = /:$/.test(match) ? 'json-key' : 'json-string';
+                } else if (/true|false/.test(match)) {
+                    cls = 'json-boolean';
+                } else if (/null/.test(match)) {
+                    cls = 'json-null';
+                }
+                return `<span class="${cls}">${escapeHtml(match)}</span>`;
+            }
+        );
+    }
+
+    // Recursive tree builder
+    buildTree(data, key = '', isRoot = false) {
+        const node = document.createElement('div');
+        node.className = 'tree-node';
+
+        if (data === null || data === undefined) {
+            node.innerHTML = `<div class="tree-node__row">
+                ${key ? `<span class="tree-node__key">${escapeHtml(key)}</span><span class="tree-node__separator">:</span>` : ''}
+                <span class="tree-node__value tree-node__value--null">${data === null ? 'null' : 'undefined'}</span>
+            </div>`;
+            return node;
+        }
+
+        if (typeof data === 'string') {
+            const isLong = data.length > 120;
+            const display = isLong ? data.substring(0, 120) + '…' : data;
+            const row = document.createElement('div');
+            row.className = 'tree-node__row';
+            row.innerHTML = `
+                ${key ? `<span class="tree-node__key">${escapeHtml(key)}</span><span class="tree-node__separator">:</span>` : ''}
+                <span class="tree-node__value tree-node__value--string">"${escapeHtml(display)}"</span>
+            `;
+            if (isLong) {
+                row.style.cursor = 'pointer';
+                row.title = 'Click to expand';
+                let expanded = false;
+                row.addEventListener('click', () => {
+                    expanded = !expanded;
+                    const valEl = row.querySelector('.tree-node__value');
+                    valEl.textContent = expanded ? `"${data}"` : `"${display}"`;
+                });
+            }
+            node.appendChild(row);
+            return node;
+        }
+
+        if (typeof data === 'number' || typeof data === 'boolean') {
+            node.innerHTML = `<div class="tree-node__row">
+                ${key ? `<span class="tree-node__key">${escapeHtml(key)}</span><span class="tree-node__separator">:</span>` : ''}
+                <span class="tree-node__value tree-node__value--${typeof data}">${data}</span>
+            </div>`;
+            return node;
+        }
+
+        // Object or Array
+        const isArray = Array.isArray(data);
+        const entries = isArray ? data.map((v, i) => [i, v]) : Object.entries(data);
+        const typeLabel = isArray ? `Array(${entries.length})` : `Object{${entries.length}}`;
+
+        const row = document.createElement('div');
+        row.className = 'tree-node__row';
+        row.innerHTML = `
+            <span class="tree-node__toggle tree-node__toggle--open">▶</span>
+            ${key ? `<span class="tree-node__key">${escapeHtml(String(key))}</span><span class="tree-node__separator">:</span>` : ''}
+            <span class="tree-node__value tree-node__value--type">${typeLabel}</span>
+        `;
+        node.appendChild(row);
+
+        const children = document.createElement('div');
+        children.className = 'tree-node__children';
+
+        for (const [k, v] of entries) {
+            children.appendChild(this.buildTree(v, String(k)));
+        }
+        node.appendChild(children);
+
+        // Toggle collapse
+        const toggle = row.querySelector('.tree-node__toggle');
+        toggle.addEventListener('click', () => {
+            const isOpen = toggle.classList.toggle('tree-node__toggle--open');
+            children.classList.toggle('tree-node__children--collapsed', !isOpen);
+        });
+
+        return node;
+    }
+}
+
+
+
+// ═══ Memory Timeline removed — memory info is centralized in the drawer ═══
+
+
+class InspectorManager {
+    constructor(flowViz) {
+        this.flowViz = flowViz;
+        this.initialized = false;
+        this.sse = null;
+        this.reconnectDelay = 1000;
+        this.maxReconnectDelay = 30000;
+
+        // Per-agent context state
+        this.agentContext = {};
+        for (const key of Object.keys(AGENTS)) {
+            this.agentContext[key] = { skills: [], mcps: [], ragChunks: 0, memoryResults: 0, memoryEvents: [] };
+        }
+    }
+
+    activate() {
+        if (this.initialized) return;
+        this.initialized = true;
+
+        this.fetchInitialData();
+        this.connectSSE();
+    }
+
+    async fetchInitialData() {
+        // Fetch MCP registry to pre-populate agent context panels
+        try {
+            const res = await fetch(`${API_BASE}/api/mcp/registry`);
+            if (res.ok) {
+                const data = await res.json();
+                for (const server of (data.servers || [])) {
+                    const agentTypes = server.agentTypes === 'all' ? Object.keys(AGENTS) : server.agentTypes;
+                    for (const at of agentTypes) {
+                        if (this.agentContext[at]) {
+                            if (!this.agentContext[at].mcps.includes(server.name)) {
+                                this.agentContext[at].mcps.push(server.name);
+                            }
+                        }
+                    }
+                }
+                // Update panels
+                for (const at of Object.keys(this.agentContext)) {
+                    this.flowViz.updateContextPanel(at, this.agentContext[at]);
+                }
+            }
+        } catch { /* non-critical */ }
+
+        // Wait for skill data to load, then re-render panels with skill explorer
+        await this.flowViz._fetchAvailableSkills();
+        for (const at of Object.keys(this.agentContext)) {
+            this.flowViz.updateContextPanel(at, this.agentContext[at]);
+        }
+    }
+
+    connectSSE() {
+        const url = `${API_BASE}/api/inspector/events`;
+        const es = new EventSource(url);
+        this.sse = es;
+        const sseEl = document.getElementById('sys-sse-status');
+
+        es.addEventListener('connected', () => {
+            if (sseEl) { sseEl.textContent = 'Live'; sseEl.className = 'system-float__value system-float__value--ok'; }
+            this.reconnectDelay = 1000;
+        });
+
+        // Skill events
+        es.addEventListener('skill:loaded', (e) => {
+            const ev = JSON.parse(e.data);
+            const at = ev.data?.agentType;
+            if (at && this.agentContext[at]) {
+                const name = ev.data.skillName || ev.data.skillId;
+                if (!this.agentContext[at].skills.includes(name)) {
+                    this.agentContext[at].skills.push(name);
+                }
+                this.flowViz.updateContextPanel(at, this.agentContext[at]);
+                // Notify CanvasDrawer of skill change
+                if (this.canvasDrawer) {
+                    this.canvasDrawer.onSkillEvent(at, 'skill:loaded');
+                    // Node pulse animation if drawer is closed
+                    if (!this.canvasDrawer.isOpen || this.canvasDrawer.currentAgent !== at) {
+                        const nodeEl = this.flowViz.nodeEls[at];
+                        if (nodeEl) {
+                            nodeEl.classList.add('agent-html-node--skill-change');
+                            setTimeout(() => nodeEl.classList.remove('agent-html-node--skill-change'), 600);
+                        }
+                    }
+                }
+            }
+        });
+
+        es.addEventListener('skill:unloaded', (e) => {
+            const ev = JSON.parse(e.data);
+            const at = ev.data?.agentType;
+            if (at && this.agentContext[at]) {
+                this.agentContext[at].skills = this.agentContext[at].skills.filter(s => s !== (ev.data.skillName || ev.data.skillId));
+                this.flowViz.updateContextPanel(at, this.agentContext[at]);
+                // Notify CanvasDrawer of skill change
+                if (this.canvasDrawer) {
+                    this.canvasDrawer.onSkillEvent(at, 'skill:unloaded');
+                }
+            }
+        });
+
+        // Context loaded (summary)
+        es.addEventListener('context:loaded', (e) => {
+            const ev = JSON.parse(e.data);
+            const at = ev.data?.agentType;
+            if (at && this.agentContext[at]) {
+                this.agentContext[at].ragChunks = ev.data.ragChunks || 0;
+                this.agentContext[at].memoryResults = ev.data.memoryResults || 0;
+                this.flowViz.updateContextPanel(at, this.agentContext[at]);
+            }
+        });
+
+        // Context unloaded — clear per-task dynamic state
+        es.addEventListener('context:unloaded', (e) => {
+            const ev = JSON.parse(e.data);
+            const at = ev.data?.agentType;
+            if (at && this.agentContext[at]) {
+                // Clear skills that were loaded for this task
+                this.agentContext[at].skills = [];
+                this.agentContext[at].ragChunks = 0;
+                this.agentContext[at].memoryResults = 0;
+                this.flowViz.updateContextPanel(at, this.agentContext[at]);
+            }
+        });
+
+        // RAG loaded
+        es.addEventListener('rag:loaded', (e) => {
+            const ev = JSON.parse(e.data);
+            const at = ev.data?.agentType;
+            if (at && this.agentContext[at]) {
+                this.agentContext[at].ragChunks = ev.data.chunkCount || 0;
+                this.flowViz.updateContextPanel(at, this.agentContext[at]);
+            }
+            // Pipeline completion notification → chat
+            if (ev.data?.pipelineSuccess !== undefined) {
+                const sources = ev.data.sources || [];
+                const filename = sources[0] || 'unknown';
+                const detail = ev.data.pipelineSuccess
+                    ? `✅ "${filename}" processed — ${ev.data.chunkCount} chunks indexed (${((ev.data.durationMs || 0) / 1000).toFixed(1)}s)`
+                    : `❌ "${filename}" processing failed: ${ev.data.error || 'unknown error'}`;
+                document.dispatchEvent(new CustomEvent('rag-pipeline-complete', { detail }));
+                // Update ingestion indicator
+                if (this.canvasDrawer) {
+                    if (ev.data.pipelineSuccess) {
+                        this.canvasDrawer.completeIngestion(filename, ev.data.chunkCount);
+                    }
+                    // Refresh drawer if open for any agent
+                    if (this.canvasDrawer.isOpen) {
+                        this.canvasDrawer.fetchAndRender(this.canvasDrawer.currentAgent);
+                    }
+                }
+                // Auto-refresh heartbeat RAG row + modal
+                this._refreshHeartbeatRAG();
+                if (window.__baseclaw?.systemModal?.activeSection === 'rag' &&
+                    window.__baseclaw?.systemModal?.overlayEl?.style?.display !== 'none') {
+                    window.__baseclaw.systemModal._renderRAGFiles();
+                }
+            }
+        });
+
+        // Memory loaded
+        es.addEventListener('memory:loaded', (e) => {
+            const ev = JSON.parse(e.data);
+            const at = ev.data?.agentType;
+            if (at && this.agentContext[at]) {
+                this.agentContext[at].memoryResults = (ev.data.episodicCount || 0) + (ev.data.semanticCount || 0);
+                this.flowViz.updateContextPanel(at, this.agentContext[at]);
+            }
+        });
+
+        // Memory Inspector events → timeline + drawer refresh
+        const memoryEventTypes = [
+            'memory:working_loaded', 'memory:working_cleared',
+            'memory:episode_written', 'memory:semantic_query',
+            'memory:semantic_write', 'memory:hitl_event', 'memory:feedback_loop'
+        ];
+        for (const evtType of memoryEventTypes) {
+            es.addEventListener(evtType, (e) => {
+                const ev = JSON.parse(e.data);
+
+                // Store event data on agent context
+                const at = ev.data?.agentType;
+                if (at && this.agentContext[at]) {
+                    const layer = evtType.includes('working') ? 'working' : evtType.includes('episod') ? 'episodic' : 'semantic';
+                    this.agentContext[at].memoryEvents.push({
+                        id: `${evtType}-${Date.now()}`,
+                        type: evtType,
+                        layer,
+                        timestamp: Date.now(),
+                        data: ev.data,
+                    });
+                    this.agentContext[at].memoryResults = this.agentContext[at].memoryEvents.length;
+                    this.flowViz.updateContextPanel(at, this.agentContext[at]);
+                }
+                // Refresh drawer if agent is currently open
+                if (this.canvasDrawer?.currentAgent === ev.data?.agentType) {
+                    this.canvasDrawer.fetchAndRender(this.canvasDrawer.currentAgent);
+                }
+            });
+        }
+
+        es.onerror = () => {
+            if (sseEl) { sseEl.textContent = 'Reconnecting…'; sseEl.className = 'system-float__value system-float__value--warn'; }
+            es.close();
+            setTimeout(() => this.connectSSE(), this.reconnectDelay);
+            this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
+        };
+    }
+
+    /** Called by HealthPoller to update system float */
+    updateSystemStatus(health) {
+        const hbEl = document.getElementById('sys-heartbeat-status');
+        const countdownEl = document.getElementById('sys-heartbeat-countdown');
+        const memEl = document.getElementById('sys-memory-status');
+        const skillsEl = document.getElementById('sys-skills-status');
+        const mcpEl = document.getElementById('sys-mcp-status');
+
+        // ── Heartbeat status ──
+        if (hbEl && health.heartbeat) {
+            const status = health.heartbeat.running ? 'running' : 'stopped';
+            hbEl.textContent = `${status} · ${health.heartbeat.fireCount} fires`;
+            hbEl.className = `system-float__value ${health.heartbeat.running ? 'system-float__value--ok' : ''}`;
+        }
+
+        // ── Heartbeat countdown timer ──
+        if (health.heartbeat && health.heartbeat.running) {
+            this._heartbeatLastFire = health.heartbeat.lastFireTime || Date.now();
+            this._heartbeatIntervalMs = health.heartbeat.intervalMs || 300000;
+            if (!this._heartbeatCountdownTimer) {
+                this._heartbeatCountdownTimer = setInterval(() => {
+                    this._updateCountdown();
+                }, 1000);
+            }
+        } else {
+            // Heartbeat stopped — clear countdown
+            if (this._heartbeatCountdownTimer) {
+                clearInterval(this._heartbeatCountdownTimer);
+                this._heartbeatCountdownTimer = null;
+            }
+            if (countdownEl) {
+                countdownEl.textContent = '—';
+                countdownEl.className = 'system-float__value system-float__countdown';
+            }
+        }
+
+        // ── Memory (3-tier: working, episodic, semantic) ──
+        if (memEl) {
+            // Memory data comes from SSE context:loaded events
+            const totalMemory = Object.values(this.agentContext).reduce(
+                (sum, ctx) => sum + (ctx.memoryResults || 0), 0
+            );
+            memEl.textContent = totalMemory > 0 ? `${totalMemory} results` : 'idle';
+            memEl.className = `system-float__value ${totalMemory > 0 ? 'system-float__value--ok' : ''}`;
+        }
+
+        // ── Skills ──
+        if (skillsEl) {
+            skillsEl.textContent = `${health.skills || '?'} registered`;
+            skillsEl.className = 'system-float__value system-float__value--ok';
+        }
+
+        // ── MCP ──
+        if (mcpEl) {
+            const count = health.mcpServers || 0;
+            mcpEl.textContent = `${count} server${count !== 1 ? 's' : ''}`;
+            mcpEl.className = 'system-float__value system-float__value--ok';
+        }
+
+        // ── RAG ──
+        const ragEl = document.getElementById('sys-rag-status');
+        if (ragEl) {
+            const totalChunks = Object.values(this.agentContext).reduce(
+                (sum, ctx) => sum + (ctx.ragChunks || 0), 0
+            );
+            ragEl.textContent = totalChunks > 0 ? `${totalChunks} chunks` : 'no docs';
+            ragEl.className = `system-float__value ${totalChunks > 0 ? 'system-float__value--ok' : ''}`;
+        }
+        // Also refresh file names in heartbeat
+        this._refreshHeartbeatRAG();
+    }
+
+    _refreshHeartbeatRAG() {
+        fetch(`${API_BASE}/api/rag/files`).then(r => r.json()).then(data => {
+            const ragEl = document.getElementById('sys-rag-status');
+            const files = data.files || [];
+            if (ragEl && files.length > 0) {
+                const names = files.map(f => f.filename).slice(0, 3);
+                const extra = files.length > 3 ? ` +${files.length - 3}` : '';
+                ragEl.textContent = names.join(', ') + extra;
+                ragEl.title = files.map(f => f.filename).join('\n');
+                ragEl.className = 'system-float__value system-float__value--ok';
+            }
+        }).catch(() => { });
+    }
+
+    /** Update the countdown display every second */
+    _updateCountdown() {
+        const countdownEl = document.getElementById('sys-heartbeat-countdown');
+        if (!countdownEl || !this._heartbeatLastFire || !this._heartbeatIntervalMs) return;
+
+        const nextFire = this._heartbeatLastFire + this._heartbeatIntervalMs;
+        const remaining = Math.max(0, nextFire - Date.now());
+        const totalSec = Math.ceil(remaining / 1000);
+        const min = Math.floor(totalSec / 60);
+        const sec = totalSec % 60;
+
+        if (remaining <= 0) {
+            countdownEl.textContent = 'firing…';
+            countdownEl.className = 'system-float__value system-float__countdown system-float__countdown--imminent';
+        } else if (totalSec <= 30) {
+            countdownEl.textContent = `${min}:${sec.toString().padStart(2, '0')}`;
+            countdownEl.className = 'system-float__value system-float__countdown system-float__countdown--imminent';
+        } else {
+            countdownEl.textContent = `${min}:${sec.toString().padStart(2, '0')}`;
+            countdownEl.className = 'system-float__value system-float__countdown';
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════
+// Bootstrap
+// ═══════════════════════════════════════════════════════════
+document.addEventListener('DOMContentLoaded', () => {
+    const flowViz = new AgentFlowVisualizer('canvas-area');
+    const chat = new ChatManager(flowViz);
+    const voiceRecorder = new VoiceRecorder(chat, flowViz);
+    const fileAttacher = new FileAttacher(chat);
+    const liveCall = new LiveCallManager(chat, flowViz);
+    const hitlPanel = new HITLPanel();
+    const healthPoller = new HealthPoller();
+    const nodeInspector = new NodeInspector();
+    const canvasDrawer = new CanvasDrawer();
+    const inspector = new InspectorManager(flowViz);
+
+    // Wire CanvasDrawer into flowViz for node click handlers
+    flowViz.canvasDrawer = canvasDrawer;
+
+    // ── Chat sidebar resize handle ──
+    const chatSidebar = document.querySelector('.chat-sidebar');
+    const resizeHandle = document.getElementById('chat-resize-handle');
+    if (resizeHandle && chatSidebar) {
+        let isResizing = false;
+        resizeHandle.addEventListener('mousedown', (e) => {
+            isResizing = true;
+            document.body.style.cursor = 'col-resize';
+            document.body.style.userSelect = 'none';
+            e.preventDefault();
+        });
+        document.addEventListener('mousemove', (e) => {
+            if (!isResizing) return;
+            const newWidth = e.clientX;
+            if (newWidth >= 200 && newWidth <= 600) {
+                chatSidebar.style.width = `${newWidth}px`;
+                flowViz.layoutNodes();
+            }
+        });
+        document.addEventListener('mouseup', () => {
+            if (isResizing) {
+                isResizing = false;
+                document.body.style.cursor = '';
+                document.body.style.userSelect = '';
+            }
+        });
+    }
+
+    // Wire CanvasDrawer into InspectorManager for live SSE updates
+    inspector.canvasDrawer = canvasDrawer;
+
+    // Activate inspector immediately
+    inspector.activate();
+
+    // Hook health updates into system float
+    const origPoll = healthPoller.poll.bind(healthPoller);
+    healthPoller.poll = async function () {
+        await origPoll();
+        // After standard poll, also update system float via inspector
+        try {
+            const res = await fetch(`${API_BASE}/health`);
+            if (res.ok) inspector.updateSystemStatus(await res.json());
+        } catch { /* ignore */ }
+    };
+
+    // ── System Inspector Modal ────────────────────────────────
+    const systemModal = new SystemModal();
+
+    // Wire heartbeat panel rows → modal
+    document.querySelectorAll('[data-modal-section]').forEach(row => {
+        row.addEventListener('click', () => {
+            systemModal.open(row.dataset.modalSection);
+        });
+    });
+
+    // Expose for debugging
+    window.__nodeInspector = nodeInspector;
+    window.__baseclaw = { chat, voiceRecorder, fileAttacher, liveCall, hitlPanel, healthPoller, flowViz, nodeInspector, inspector, canvasDrawer, systemModal };
+});
+
+// ══════════════════════════════════════════════════════════════
+// System Inspector Modal
+// ══════════════════════════════════════════════════════════════
+
+class SystemModal {
+    constructor() {
+        this.overlayEl = document.getElementById('system-modal-overlay');
+        this.navEl = document.getElementById('sys-modal-nav');
+        this.contentEl = document.getElementById('sys-modal-content');
+        this.activeSection = 'skills';
+
+        this.sections = [
+            { id: 'heartbeat', icon: '💓', label: 'Heartbeat' },
+            { id: 'skills', icon: '📦', label: 'Skills' },
+            { id: 'mcps', icon: '🔌', label: 'MCPs' },
+            { id: 'rag', icon: '📄', label: 'RAG Files' },
+            { id: 'prefs', icon: '👤', label: 'User Preferences' },
+            { id: 'episodic', icon: '📖', label: 'Episodic Memory' },
+            { id: 'memory', icon: '🧠', label: 'Knowledge Memory' },
+        ];
+
+        // Close handlers
+        document.getElementById('sys-modal-close')?.addEventListener('click', () => this.close());
+        this.overlayEl?.addEventListener('click', (e) => {
+            if (e.target === this.overlayEl) this.close();
+        });
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && this.overlayEl?.style.display !== 'none') this.close();
+        });
+    }
+
+    open(section) {
+        this.activeSection = section || 'skills';
+        // Map 'memory' from heartbeat to 'episodic' as default memory tab
+        if (this.activeSection === 'memory') this.activeSection = 'episodic';
+        this.overlayEl.style.display = 'flex';
+        this._renderNav();
+        this._renderContent();
+    }
+
+    close() {
+        this.overlayEl.style.display = 'none';
+        if (this._heartbeatTimer) { clearInterval(this._heartbeatTimer); this._heartbeatTimer = null; }
+    }
+
+    _renderNav() {
+        this.navEl.innerHTML = this.sections.map(s => `
+            <div class="sys-modal__nav-item ${s.id === this.activeSection ? 'sys-modal__nav-item--active' : ''}"
+                 data-nav-section="${s.id}">
+                <span>${s.icon}</span>
+                <span>${s.label}</span>
+            </div>
+        `).join('');
+
+        this.navEl.querySelectorAll('[data-nav-section]').forEach(el => {
+            el.addEventListener('click', () => {
+                this.activeSection = el.dataset.navSection;
+                this._renderNav();
+                this._renderContent();
+            });
+        });
+    }
+
+    async _renderContent() {
+        this.contentEl.innerHTML = '<div style="color:var(--text-muted);padding:20px;">Loading…</div>';
+        try {
+            switch (this.activeSection) {
+                case 'heartbeat': await this._renderHeartbeat(); break;
+                case 'skills': await this._renderSkills(); break;
+                case 'mcps': await this._renderMCPs(); break;
+                case 'rag': await this._renderRAGFiles(); break;
+                case 'prefs': await this._renderUserPreferences(); break;
+                case 'episodic': await this._renderEpisodic(); break;
+                case 'memory': await this._renderKnowledge(); break;
+            }
+        } catch (err) {
+            this.contentEl.innerHTML = `<div style="color:#ef4444;padding:20px;">Error: ${err.message}</div>`;
+        }
+    }
+
+    async _renderHeartbeat() {
+        // Fetch heartbeat status + tasks in parallel
+        const [healthRes, tasksRes] = await Promise.all([
+            fetch(`${API_BASE}/health`).then(r => r.json()).catch(() => ({})),
+            fetch(`${API_BASE}/tasks`).then(r => r.json()).catch(() => []),
+        ]);
+
+        const hb = healthRes.heartbeat || {};
+        const tasks = Array.isArray(tasksRes) ? tasksRes : [];
+        const executingTask = tasks.find(t => t.status === 'in_progress');
+        const queuedTasks = tasks.filter(t => t.status === 'queued');
+        const completedTasks = tasks.filter(t => t.status === 'completed');
+        const failedTasks = tasks.filter(t => t.status === 'failed');
+
+        // Countdown calc
+        let countdownHtml = '<span style="color:var(--text-muted);">—</span>';
+        const baseTime = hb.lastFireTime || hb.startedAt;
+        if (hb.running && baseTime && hb.intervalMs) {
+            const nextFire = new Date(baseTime).getTime() + hb.intervalMs;
+            const remainMs = nextFire - Date.now();
+            if (remainMs > 0) {
+                const min = Math.floor(remainMs / 60000);
+                const sec = Math.floor((remainMs % 60000) / 1000);
+                countdownHtml = `<span style="color:var(--accent-primary);font-size:18px;font-weight:600;" id="sys-hb-countdown">${min}m ${sec}s</span>`;
+            } else {
+                countdownHtml = '<span style="color:#f59e0b;font-size:14px;">Firing now…</span>';
+            }
+        }
+
+        const statusColor = hb.running ? '#22c55e' : '#ef4444';
+        const statusLabel = hb.running ? 'Running' : 'Stopped';
+        const intervalMin = hb.intervalMs ? (hb.intervalMs / 60000).toFixed(0) : '—';
+        const lastFire = hb.lastFireTime ? new Date(hb.lastFireTime).toLocaleTimeString() : 'Never';
+
+        const statusBadge = (status) => {
+            const colors = { queued: '#60a5fa', in_progress: '#f59e0b', completed: '#22c55e', failed: '#ef4444' };
+            return `<span style="font-size:9px;padding:1px 6px;border-radius:3px;background:${colors[status] || '#666'};color:#000;font-weight:500;">${status}</span>`;
+        };
+
+        const taskRow = (t) => `
+            <div class="sys-modal__card" style="margin-bottom:6px;">
+                <div class="sys-modal__card-header">
+                    <span class="sys-modal__card-name">${escapeHtml(t.title)}</span>
+                    ${statusBadge(t.status)}
+                </div>
+                <div class="sys-modal__card-desc">${escapeHtml(t.description || '—')}</div>
+                <div style="font-size:9px;color:var(--text-muted);margin-top:4px;">
+                    Priority: ${t.priority ?? '—'} · Agent: ${t.assignedAgent || 'auto'}
+                    ${t.completedAt ? ` · Completed: ${new Date(t.completedAt).toLocaleString()}` : ''}
+                </div>
+                ${t.result ? `<div style="font-size:10px;color:var(--text-secondary);margin-top:4px;padding:6px;background:rgba(0,0,0,0.2);border-radius:4px;max-height:80px;overflow-y:auto;">${escapeHtml(t.result.slice(0, 300))}</div>` : ''}
+            </div>
+        `;
+
+        this.contentEl.innerHTML = `
+            <div class="sys-modal__section-header">
+                <h3>💓 Heartbeat</h3>
+                <span class="sys-modal__count" style="background:${statusColor}20;color:${statusColor};">${statusLabel}</span>
+            </div>
+
+            <!-- Status card -->
+            <div class="sys-modal__card" style="margin-bottom:12px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;">
+                    <div>
+                        <div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.04em;">Next Fire In</div>
+                        <div style="margin-top:4px;">${countdownHtml}</div>
+                    </div>
+                    <div style="text-align:right;font-size:10px;color:var(--text-secondary);line-height:1.8;">
+                        <div>🔥 Fires: <strong>${hb.fireCount ?? 0}</strong></div>
+                        <div>✅ Tasks executed: <strong>${hb.tasksExecuted ?? 0}</strong></div>
+                        <div>⏱ Interval: <strong>${intervalMin}m</strong></div>
+                        <div>🕐 Last fire: <strong>${lastFire}</strong></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Currently executing -->
+            ${executingTask ? `
+                <div class="mem-subsection-title" style="margin-bottom:6px;">⚡ Currently Executing</div>
+                ${taskRow(executingTask)}
+            ` : '<div style="color:var(--text-muted);font-size:10px;margin-bottom:12px;">No task currently executing.</div>'}
+
+            <!-- Queued tasks -->
+            <div class="mem-subsection-title" style="margin-bottom:6px;">📋 Queued Tasks (${queuedTasks.length})</div>
+            ${queuedTasks.length === 0
+                ? '<div style="color:var(--text-muted);font-size:10px;margin-bottom:12px;">No tasks in queue.</div>'
+                : queuedTasks.map(taskRow).join('')}
+
+            <!-- Completed tasks -->
+            ${completedTasks.length > 0 ? `
+                <div class="mem-subsection-title" style="margin-top:12px;margin-bottom:6px;">✅ Completed (${completedTasks.length})</div>
+                ${completedTasks.slice(0, 5).map(taskRow).join('')}
+            ` : ''}
+
+            <!-- Failed tasks -->
+            ${failedTasks.length > 0 ? `
+                <div class="mem-subsection-title" style="margin-top:12px;margin-bottom:6px;">❌ Failed (${failedTasks.length})</div>
+                ${failedTasks.slice(0, 5).map(taskRow).join('')}
+            ` : ''}
+        `;
+
+        // Live countdown timer
+        if (hb.running && baseTime && hb.intervalMs) {
+            const nextFire = new Date(baseTime).getTime() + hb.intervalMs;
+            this._heartbeatTimer = setInterval(() => {
+                const el = document.getElementById('sys-hb-countdown');
+                if (!el) { clearInterval(this._heartbeatTimer); return; }
+                const remainMs = nextFire - Date.now();
+                if (remainMs <= 0) {
+                    el.textContent = 'Firing now…';
+                    el.style.color = '#f59e0b';
+                    clearInterval(this._heartbeatTimer);
+                    return;
+                }
+                const min = Math.floor(remainMs / 60000);
+                const sec = Math.floor((remainMs % 60000) / 1000);
+                el.textContent = `${min}m ${sec}s`;
+            }, 1000);
+        }
+    }
+
+    async _renderSkills() {
+        const agents = ['conversation', 'ideation', 'planning', 'execution', 'reviewer'];
+
+        // Fetch all registered + loaded per agent in parallel
+        const [regRes, ...loadedResults] = await Promise.all([
+            fetch(`${API_BASE}/api/skills/registry`).then(r => r.json()),
+            ...agents.map(a => fetch(`${API_BASE}/api/skills/loaded/${a}`).then(r => r.json()).catch(() => ({ skills: [] })))
+        ]);
+
+        const allSkills = regRes.skills || [];
+
+        // Build map of loaded skill IDs → which agents use them
+        const activeMap = new Map(); // skillId → { skill, agents: [] }
+        agents.forEach((agent, i) => {
+            const loaded = loadedResults[i]?.skills || [];
+            loaded.forEach(s => {
+                if (!activeMap.has(s.id)) {
+                    activeMap.set(s.id, { skill: s, agents: [agent] });
+                } else {
+                    activeMap.get(s.id).agents.push(agent);
+                }
+            });
+        });
+
+        const activeSkills = [...activeMap.values()];
+        const availableSkills = allSkills.filter(s => !activeMap.has(s.id));
+
+        const skillCard = (s, agentList) => `
+            <div class="sys-modal__card">
+                <div class="sys-modal__card-header">
+                    <span class="sys-modal__card-name">${escapeHtml(s.name || s.id)}</span>
+                    <span class="sys-modal__card-badge">${escapeHtml(s.category || 'builtin')}</span>
+                </div>
+                ${s.description ? `<div class="sys-modal__card-desc">${escapeHtml(s.description)}</div>` : ''}
+                ${agentList ? `<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">${agentList.map(a =>
+            `<span style="font-size:8px;padding:1px 5px;border-radius:3px;background:rgba(34,197,94,0.15);color:#22c55e;">${a}</span>`
+        ).join('')}</div>` : ''}
+            </div>
+        `;
+
+        this.contentEl.innerHTML = `
+            <div class="sys-modal__section-header">
+                <h3>📦 Active Skills</h3>
+                <span class="sys-modal__count">${activeSkills.length} loaded</span>
+            </div>
+            <div class="sys-modal__list">
+                ${activeSkills.length === 0 ? '<div class="sys-modal__empty">No active skills.</div>' :
+                activeSkills.map(({ skill, agents: ag }) => skillCard(skill, ag)).join('')}
+            </div>
+            ${availableSkills.length > 0 ? `
+                <button id="sys-toggle-avail-skills" style="margin-top:12px;background:none;border:1px solid rgba(255,255,255,0.1);color:var(--text-secondary);font-size:10px;padding:4px 10px;border-radius:4px;cursor:pointer;">
+                    Show available skills (${availableSkills.length})
+                </button>
+                <div id="sys-avail-skills" style="display:none;margin-top:8px;">
+                    <div class="sys-modal__section-header" style="margin-top:8px;">
+                        <h3 style="font-size:12px;opacity:0.7;">📦 Available (Not Loaded)</h3>
+                        <span class="sys-modal__count">${availableSkills.length}</span>
+                    </div>
+                    <div class="sys-modal__list">
+                        ${availableSkills.map(s => skillCard(s, null)).join('')}
+                    </div>
+                </div>
+            ` : ''}
+        `;
+
+        document.getElementById('sys-toggle-avail-skills')?.addEventListener('click', (e) => {
+            const container = document.getElementById('sys-avail-skills');
+            if (!container) return;
+            const visible = container.style.display !== 'none';
+            container.style.display = visible ? 'none' : 'block';
+            e.target.textContent = visible
+                ? `Show available skills (${availableSkills.length})`
+                : `Hide available skills`;
+        });
+    }
+
+    async _renderMCPs() {
+        const res = await fetch(`${API_BASE}/api/mcp/registry`);
+        const data = await res.json();
+        const servers = data.servers || [];
+
+        let html = `
+            <div class="sys-modal__section-header">
+                <h3>🔌 MCP Servers</h3>
+                <span class="sys-modal__count">${servers.length} servers</span>
+            </div>
+            <div class="sys-modal__list">
+        `;
+
+        for (const srv of servers) {
+            let toolsHtml = '';
+            try {
+                const tRes = await fetch(`${API_BASE}/api/mcp/tools/${srv.id}`);
+                const tData = await tRes.json();
+                const tools = tData.tools || [];
+                toolsHtml = tools.map(t => `
+                    <div style="font-size:10px;padding:3px 0;color:var(--text-secondary);">
+                        <code style="color:var(--accent-primary);">${escapeHtml(t.name)}</code>
+                        ${t.description ? ` — ${escapeHtml(t.description.slice(0, 80))}` : ''}
+                    </div>
+                `).join('');
+            } catch { /* ignore */ }
+
+            html += `
+                <div class="sys-modal__card">
+                    <div class="sys-modal__card-header">
+                        <span class="sys-modal__card-name">${escapeHtml(srv.name || srv.id)}</span>
+                        <span class="sys-modal__card-badge">${srv.transport || 'stdio'}</span>
+                    </div>
+                    ${toolsHtml ? `<div style="margin-top:6px;border-top:1px solid rgba(255,255,255,0.06);padding-top:6px;">${toolsHtml}</div>` : ''}
+                </div>
+            `;
+        }
+
+        html += '</div>';
+        this.contentEl.innerHTML = html;
+    }
+
+    async _renderUserPreferences() {
+        const res = await fetch(`${API_BASE}/api/user-preferences`);
+        const data = await res.json();
+        const facts = data.facts || [];
+
+        this.contentEl.innerHTML = `
+            <div class="sys-modal__section-header">
+                <h3>👤 User Preferences</h3>
+                <span class="sys-modal__count">${facts.length} facts</span>
+            </div>
+            <div class="sys-modal__description">
+                Important user preferences and personal facts, automatically extracted from conversations. Stored in <code>data/user-preferences.md</code>.
+            </div>
+            ${facts.length === 0
+                ? '<div class="sys-modal__empty">No preferences stored yet. Chat with the agent and share personal information — it will be remembered here.</div>'
+                : `<div style="display:flex;flex-direction:column;gap:8px;">
+                    ${facts.map((f, i) => `
+                        <div class="sys-modal__card" style="padding:10px 14px;">
+                            <span style="color:var(--text-secondary);font-size:11px;margin-right:6px;">${i + 1}.</span>
+                            ${escapeHtml(f)}
+                        </div>
+                    `).join('')}
+                </div>`
+            }
+            <div style="margin-top:12px;display:flex;gap:8px;">
+                <button class="mem-reset-btn" id="sys-clear-prefs">🗑 Clear Preferences</button>
+            </div>
+        `;
+
+        document.getElementById('sys-clear-prefs')?.addEventListener('click', async () => {
+            if (!confirm('Clear all user preferences?')) return;
+            await fetch(`${API_BASE}/api/user-preferences`, { method: 'DELETE' });
+            this._renderUserPreferences();
+        });
+    }
+
+    async _renderRAGFiles() {
+        const res = await fetch(`${API_BASE}/api/rag/files`);
+        const data = await res.json();
+        const files = data.files || [];
+
+        this.contentEl.innerHTML = `
+            <div class="sys-modal__section-header">
+                <h3>📄 RAG Files</h3>
+                <span class="sys-modal__count">${files.length} files</span>
+            </div>
+            ${files.length === 0
+                ? '<div class="sys-modal__empty">No files uploaded. Use the 📎 button to upload documents.</div>'
+                : `<div class="sys-modal__table-wrap">
+                    <table class="sys-modal__table">
+                        <thead>
+                            <tr>
+                                <th>Filename</th>
+                                <th>Type</th>
+                                <th>Size</th>
+                                <th>Chunks</th>
+                                <th>Date</th>
+                                <th></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${files.map(f => `
+                                <tr>
+                                    <td title="${escapeHtml(f.filename)}">${escapeHtml(f.filename)}</td>
+                                    <td><span class="sys-modal__card-badge">${escapeHtml(f.fileType || '—')}</span></td>
+                                    <td>${this._formatBytes(f.sizeBytes)}</td>
+                                    <td>${f.chunkCount}</td>
+                                    <td>${new Date(f.createdAt).toLocaleDateString()}</td>
+                                    <td style="display:flex;gap:4px;">
+                                        <a href="${API_BASE}/api/rag/files/${encodeURIComponent(f.filename)}/download" download
+                                           style="font-size:12px;text-decoration:none;padding:2px 6px;border-radius:3px;background:rgba(99,102,241,0.15);color:var(--accent-primary);cursor:pointer;"
+                                           title="Download">⬇</a>
+                                        <button class="mem-reset-btn sys-rag-delete" data-rag-filename="${escapeHtml(f.filename)}">🗑</button>
+                                    </td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>`
+            }
+            <div style="margin-top:12px;display:flex;gap:8px;">
+                <button class="mem-reset-btn" id="sys-clear-rag">🗑 Clear All RAG</button>
+            </div>
+        `;
+        this._attachRAGHandlers();
+    }
+
+    async _renderEpisodic() {
+        let count = '—';
+        let recentEpisodes = [];
+        try {
+            const res = await fetch(`${API_BASE}/api/node/conversation/memory/episodic`);
+            const data = await res.json();
+            count = data.total ?? data.episodes?.length ?? '—';
+            recentEpisodes = data.episodes || [];
+        } catch { /* ignore */ }
+
+        const episodeCard = (ep) => {
+            const taskPreview = (ep.taskDescription || '').slice(0, 120);
+            const outcomePreview = (ep.outcome || '').slice(0, 150);
+            const fullOutcome = (ep.outcome || '').length > 150 ? ep.outcome : null;
+            const dur = ep.durationMs ? `${(ep.durationMs / 1000).toFixed(1)}s` : '—';
+            const date = ep.createdAt ? new Date(ep.createdAt).toLocaleString() : '—';
+            const agentColor = { conversation: '#60a5fa', ideation: '#a78bfa', planning: '#34d399', execution: '#f59e0b', reviewer: '#f472b6' };
+            return `
+                <div class="sys-modal__card" style="margin-bottom:6px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+                        <span style="font-size:8px;padding:1px 5px;border-radius:3px;background:${agentColor[ep.agentType] || '#666'}22;color:${agentColor[ep.agentType] || '#999'};">${ep.agentType}</span>
+                        <span style="font-size:8px;color:var(--text-muted);">${dur} · ${date}</span>
+                    </div>
+                    <div style="font-size:10px;color:var(--text-primary);font-weight:500;margin-bottom:3px;">${escapeHtml(taskPreview)}${taskPreview.length < (ep.taskDescription || '').length ? '…' : ''}</div>
+                    <div class="sys-ep-preview" style="font-size:10px;color:var(--text-secondary);line-height:1.4;">${escapeHtml(outcomePreview)}${fullOutcome ? '…' : ''}</div>
+                    ${fullOutcome ? `
+                        <button class="sys-ep-expand" style="margin-top:3px;background:none;border:none;color:var(--accent-primary);font-size:9px;cursor:pointer;padding:0;">▸ Show full outcome</button>
+                        <div class="sys-ep-full" style="display:none;margin-top:4px;font-size:10px;color:var(--text-secondary);line-height:1.4;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow-y:auto;padding:6px;background:rgba(0,0,0,0.15);border-radius:4px;">${escapeHtml(fullOutcome)}</div>
+                    ` : ''}
+                </div>
+            `;
+        };
+
+        this.contentEl.innerHTML = `
+            <div class="sys-modal__section-header">
+                <h3>📖 Episodic Memory</h3>
+                <span class="sys-modal__count">${count} episodes</span>
+            </div>
+            <div style="font-size:10px;color:var(--text-muted);margin-bottom:12px;">
+                Search conversation episodes by task description or outcome.
+            </div>
+
+            <!-- Search bar -->
+            <div style="display:flex;gap:6px;align-items:center;margin-bottom:12px;">
+                <input type="text" id="sys-ep-query" placeholder="Search episodes…"
+                    style="flex:1;padding:6px 10px;font-size:11px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.1);border-radius:6px;color:var(--text-primary);outline:none;">
+                <button id="sys-ep-search-btn" style="padding:5px 12px;font-size:10px;background:var(--accent-primary,#6366f1);color:#fff;border:none;border-radius:4px;cursor:pointer;white-space:nowrap;">
+                    🔍 Search
+                </button>
+            </div>
+
+            <!-- Results area -->
+            <div id="sys-ep-results">
+                ${recentEpisodes.length > 0
+                ? `<div style="font-size:9px;color:var(--text-muted);margin-bottom:6px;">Recent episodes</div>${recentEpisodes.slice(0, 10).map(episodeCard).join('')}`
+                : '<div style="color:var(--text-muted);font-size:10px;text-align:center;padding:20px 0;">No episodes yet.</div>'}
+            </div>
+
+            <div style="margin-top:16px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.06);">
+                <button class="mem-reset-btn" id="sys-clear-episodic">🗑 Clear All Episodes</button>
+            </div>
+        `;
+
+        // Expand handlers for initial episodes
+        this._attachEpisodeExpanders();
+
+        // Search handler
+        const searchBtn = document.getElementById('sys-ep-search-btn');
+        const queryInput = document.getElementById('sys-ep-query');
+        const resultsEl = document.getElementById('sys-ep-results');
+
+        const doSearch = async () => {
+            const q = queryInput.value.trim();
+            if (!q) return;
+            searchBtn.disabled = true;
+            searchBtn.textContent = '⏳';
+            resultsEl.innerHTML = '<div style="color:var(--text-muted);font-size:10px;text-align:center;padding:20px 0;">Searching…</div>';
+
+            try {
+                // Search across all agents
+                const agents = ['conversation', 'ideation', 'planning', 'execution', 'reviewer'];
+                const responses = await Promise.all(
+                    agents.map(a => fetch(`${API_BASE}/api/node/${a}/memory/episodic/search?q=${encodeURIComponent(q)}`).then(r => r.json()).catch(() => ({ episodes: [] })))
+                );
+
+                // Merge and deduplicate by ID, sort by date
+                const seen = new Set();
+                const allEps = [];
+                responses.forEach(r => {
+                    (r.episodes || []).forEach(ep => {
+                        if (!seen.has(ep.id)) { seen.add(ep.id); allEps.push(ep); }
+                    });
+                });
+                allEps.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+
+                if (allEps.length === 0) {
+                    resultsEl.innerHTML = '<div style="color:var(--text-muted);font-size:10px;text-align:center;padding:20px 0;">No episodes found.</div>';
+                } else {
+                    resultsEl.innerHTML = `
+                        <div style="font-size:9px;color:var(--text-muted);margin-bottom:6px;">${allEps.length} episodes matching "${escapeHtml(q)}"</div>
+                        ${allEps.map(episodeCard).join('')}
+                    `;
+                    this._attachEpisodeExpanders();
+                }
+            } catch (err) {
+                resultsEl.innerHTML = `<div style="color:#ef4444;font-size:10px;padding:12px 0;">Error: ${err.message}</div>`;
+            } finally {
+                searchBtn.disabled = false;
+                searchBtn.textContent = '🔍 Search';
+            }
+        };
+
+        searchBtn?.addEventListener('click', doSearch);
+        queryInput?.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
+
+        document.getElementById('sys-clear-episodic')?.addEventListener('click', () => this._resetNamespace('episodic'));
+    }
+
+    _attachEpisodeExpanders() {
+        this.contentEl.querySelectorAll('.sys-ep-expand').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const fullEl = btn.nextElementSibling;
+                const previewEl = btn.previousElementSibling;
+                const visible = fullEl.style.display !== 'none';
+                fullEl.style.display = visible ? 'none' : 'block';
+                previewEl.style.display = visible ? 'block' : 'none';
+                btn.textContent = visible ? '▸ Show full outcome' : '▾ Hide full outcome';
+            });
+        });
+    }
+
+    async _renderKnowledge() {
+        let queryCount = '—';
+        try {
+            const res = await fetch(`${API_BASE}/api/node/conversation/memory/semantic`);
+            const data = await res.json();
+            queryCount = data.totalQueries ?? '—';
+        } catch { /* ignore */ }
+
+        this.contentEl.innerHTML = `
+            <div class="sys-modal__section-header">
+                <h3>🧠 Knowledge Memory</h3>
+                <span class="sys-modal__count">${queryCount} recent queries</span>
+            </div>
+            <div style="font-size:10px;color:var(--text-muted);margin-bottom:12px;">
+                Search Pinecone memories by meaning. Results are ranked by semantic similarity.
+            </div>
+
+            <!-- Search bar -->
+            <div style="display:flex;gap:6px;align-items:center;margin-bottom:12px;">
+                <input type="text" id="sys-km-query" placeholder="Search memories…"
+                    style="flex:1;padding:6px 10px;font-size:11px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.1);border-radius:6px;color:var(--text-primary);outline:none;">
+                <select id="sys-km-ns" style="padding:5px 8px;font-size:10px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.1);border-radius:4px;color:var(--text-primary);">
+                    <option value="knowledge">Knowledge</option>
+                    <option value="rag">RAG</option>
+                </select>
+                <input type="number" id="sys-km-topk" value="10" min="1" max="50"
+                    style="width:44px;padding:5px;font-size:10px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.1);border-radius:4px;color:var(--text-primary);text-align:center;"
+                    title="Top K results">
+                <button id="sys-km-search-btn" style="padding:5px 12px;font-size:10px;background:var(--accent-primary,#6366f1);color:#fff;border:none;border-radius:4px;cursor:pointer;white-space:nowrap;">
+                    🔍 Search
+                </button>
+            </div>
+
+            <!-- Results area -->
+            <div id="sys-km-results" style="min-height:60px;">
+                <div style="color:var(--text-muted);font-size:10px;text-align:center;padding:20px 0;">
+                    Type a query and hit Search to browse memories.
+                </div>
+            </div>
+
+            <div style="margin-top:16px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.06);">
+                <button class="mem-reset-btn" id="sys-clear-knowledge">🗑 Clear All Knowledge</button>
+            </div>
+        `;
+
+        // Search handler
+        const searchBtn = document.getElementById('sys-km-search-btn');
+        const queryInput = document.getElementById('sys-km-query');
+        const resultsEl = document.getElementById('sys-km-results');
+
+        const doSearch = async () => {
+            const q = queryInput.value.trim();
+            if (!q) return;
+            const ns = document.getElementById('sys-km-ns').value;
+            const topK = parseInt(document.getElementById('sys-km-topk').value || '10');
+            searchBtn.disabled = true;
+            searchBtn.textContent = '⏳';
+            resultsEl.innerHTML = '<div style="color:var(--text-muted);font-size:10px;text-align:center;padding:20px 0;">Searching…</div>';
+
+            try {
+                const res = await fetch(`${API_BASE}/api/node/conversation/memory/semantic/query`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ query: q, namespace: ns, topK }),
+                });
+                const data = await res.json();
+                const results = data.results || [];
+
+                if (results.length === 0) {
+                    resultsEl.innerHTML = '<div style="color:var(--text-muted);font-size:10px;text-align:center;padding:20px 0;">No results found.</div>';
+                } else {
+                    resultsEl.innerHTML = `
+                        <div style="font-size:9px;color:var(--text-muted);margin-bottom:8px;">${results.length} results from <strong>${ns}</strong></div>
+                        ${results.map((r, i) => {
+                        const score = (r.score * 100).toFixed(1);
+                        const content = r.content || r.pageContent || r.metadata?.text || '';
+                        const source = r.metadata?.source_file || r.metadata?.source || '';
+                        const preview = content.slice(0, 200);
+                        const full = content.length > 200 ? content : null;
+                        return `
+                                <div class="sys-modal__card" style="margin-bottom:6px;">
+                                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+                                        <span style="font-size:10px;font-weight:500;color:var(--text-primary);">#${i + 1}</span>
+                                        <div style="display:flex;align-items:center;gap:6px;">
+                                            ${source ? `<span style="font-size:8px;padding:1px 5px;border-radius:3px;background:rgba(99,102,241,0.15);color:var(--accent-primary);">${escapeHtml(source)}</span>` : ''}
+                                            <span style="font-size:9px;color:${parseFloat(score) > 80 ? '#22c55e' : parseFloat(score) > 50 ? '#f59e0b' : '#ef4444'};">${score}%</span>
+                                        </div>
+                                    </div>
+                                    <div style="width:100%;height:3px;background:rgba(255,255,255,0.06);border-radius:2px;margin-bottom:6px;">
+                                        <div style="height:100%;width:${score}%;background:${parseFloat(score) > 80 ? '#22c55e' : parseFloat(score) > 50 ? '#f59e0b' : '#ef4444'};border-radius:2px;"></div>
+                                    </div>
+                                    <div class="sys-km-preview" style="font-size:10px;color:var(--text-secondary);line-height:1.5;white-space:pre-wrap;word-break:break-word;">${escapeHtml(preview)}${full ? '…' : ''}</div>
+                                    ${full ? `
+                                        <button class="sys-km-expand" style="margin-top:4px;background:none;border:none;color:var(--accent-primary);font-size:9px;cursor:pointer;padding:0;">▸ Show full</button>
+                                        <div class="sys-km-full" style="display:none;margin-top:4px;font-size:10px;color:var(--text-secondary);line-height:1.5;white-space:pre-wrap;word-break:break-word;max-height:300px;overflow-y:auto;padding:6px;background:rgba(0,0,0,0.15);border-radius:4px;">${escapeHtml(full)}</div>
+                                    ` : ''}
+                                </div>
+                            `;
+                    }).join('')}
+                    `;
+
+                    // Expand/collapse handlers
+                    resultsEl.querySelectorAll('.sys-km-expand').forEach(btn => {
+                        btn.addEventListener('click', () => {
+                            const fullEl = btn.nextElementSibling;
+                            const previewEl = btn.previousElementSibling;
+                            const visible = fullEl.style.display !== 'none';
+                            fullEl.style.display = visible ? 'none' : 'block';
+                            previewEl.style.display = visible ? 'block' : 'none';
+                            btn.textContent = visible ? '▸ Show full' : '▾ Hide full';
+                        });
+                    });
+                }
+            } catch (err) {
+                resultsEl.innerHTML = `<div style="color:#ef4444;font-size:10px;padding:12px 0;">Error: ${err.message}</div>`;
+            } finally {
+                searchBtn.disabled = false;
+                searchBtn.textContent = '🔍 Search';
+            }
+        };
+
+        searchBtn?.addEventListener('click', doSearch);
+        queryInput?.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
+
+        document.getElementById('sys-clear-knowledge')?.addEventListener('click', () => this._resetNamespace('knowledge'));
+    }
+
+    _attachRAGHandlers() {
+        // Per-file delete
+        this.contentEl.querySelectorAll('.sys-rag-delete').forEach(btn => {
+            btn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                const filename = btn.dataset.ragFilename;
+                if (!confirm(`Delete "${filename}" from RAG? This cannot be undone.`)) return;
+                btn.disabled = true;
+                btn.textContent = '⏳';
+                try {
+                    const res = await fetch(`${API_BASE}/api/rag/files/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+                    const data = await res.json();
+                    if (data.success) {
+                        await this._renderRAGFiles(); // refresh
+                    } else {
+                        btn.textContent = '❌';
+                    }
+                } catch {
+                    btn.textContent = '❌';
+                }
+            });
+        });
+
+        // Clear all RAG
+        document.getElementById('sys-clear-rag')?.addEventListener('click', () => this._resetNamespace('rag'));
+    }
+
+    async _resetNamespace(ns) {
+        const labels = { rag: 'RAG documents', knowledge: 'Knowledge memories', episodic: 'Episodic episodes' };
+        if (!confirm(`Are you sure you want to delete all ${labels[ns] || ns}? This cannot be undone.`)) return;
+        try {
+            const res = await fetch(`${API_BASE}/api/memory/reset/${ns}`, { method: 'DELETE' });
+            const data = await res.json();
+            if (data.success) {
+                // Refresh the current section
+                await this._renderContent();
+            }
+        } catch (err) {
+            console.error(`Failed to reset ${ns}:`, err);
+        }
+    }
+
+    _formatBytes(bytes) {
+        if (!bytes || bytes === 0) return '0 B';
+        const k = 1024;
+        const sizes = ['B', 'KB', 'MB', 'GB'];
+        const i = Math.floor(Math.log(bytes) / Math.log(k));
+        return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+    }
+}
+

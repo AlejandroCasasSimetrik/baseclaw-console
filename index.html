@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description"
+        content="BaseClaw Testing Console — Interactive testing interface for the multi-agent AI architecture">
+    <title>BaseClaw Testing Console</title>
+    <link rel="stylesheet" href="/styles.css">
+    <link rel="icon"
+        href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🦀</text></svg>">
+</head>
+
+<body>
+    <div id="app">
+        <!-- ═══ Status Bar ═══ -->
+        <header class="status-bar">
+            <div class="status-bar__brand">
+                🦀 <span>BaseClaw</span> Testing Console
+            </div>
+            <div class="status-bar__indicators">
+                <div class="status-indicator" id="status-connection">
+                    <div class="status-dot" id="status-dot-connection"></div>
+                    <span id="status-label-connection">Connecting…</span>
+                </div>
+                <div class="status-indicator" id="status-heartbeat">
+                    <span>💓</span>
+                    <span id="status-label-heartbeat">—</span>
+                </div>
+                <div class="status-indicator" id="status-hitl-top">
+                    <div class="status-dot" id="status-dot-hitl"></div>
+                    <span id="status-label-hitl">HITL: idle</span>
+                </div>
+                <div class="status-indicator">
+                    <span>📦</span>
+                    <span id="status-label-skills">— skills</span>
+                </div>
+                <div class="status-indicator">
+                    <span>🔌</span>
+                    <span id="status-label-mcp">— MCP</span>
+                </div>
+            </div>
+        </header>
+
+        <!-- ═══ Main Content ═══ -->
+        <div class="main-content">
+            <!-- ── Chat Sidebar (Left) ── -->
+            <aside class="chat-sidebar">
+                <div class="chat-messages" id="chat-messages">
+                    <div class="empty-state" id="empty-state">
+                        <div class="empty-state__icon">🦀</div>
+                        <div class="empty-state__title">BaseClaw</div>
+                        <div class="empty-state__desc">
+                            Send a message to see agents activate.
+                        </div>
+                    </div>
+                </div>
+
+                <div class="chat-input-area">
+                    <div class="file-preview-strip" id="file-preview-strip"></div>
+                    <div class="chat-input-row">
+                        <button class="btn btn-icon" id="btn-attach" data-tooltip="Attach file">📎</button>
+                        <button class="btn btn-icon" id="btn-voice" data-tooltip="Record voice">🎤</button>
+                        <textarea class="chat-input" id="chat-input" placeholder="Type a message… (Enter to send)"
+                            rows="1"></textarea>
+                        <button class="btn btn-send" id="btn-send" data-tooltip="Send">➤</button>
+                        <button class="btn btn-icon" id="btn-call" data-tooltip="Live call">📞</button>
+                    </div>
+                </div>
+            </aside>
+
+            <!-- Resize handle for chat sidebar -->
+            <div class="chat-resize-handle" id="chat-resize-handle"></div>
+
+            <!-- ── Canvas Area (Right — Full Agent Graph) ── -->
+            <main class="canvas-area" id="canvas-area">
+                <!-- Vertical column: canvas content on top, timeline at bottom -->
+                <div class="canvas-area__column">
+                    <!-- Inner content wrapper -->
+                    <div class="canvas-area__content" id="canvas-content">
+                        <!-- Agent nodes are rendered by JS as positioned HTML elements -->
+                        <!-- Floating context panels are created by JS next to each node -->
+
+                        <!-- Floating system status panel -->
+                        <div class="system-float" id="system-float">
+                            <div class="system-float__row" data-modal-section="heartbeat" style="cursor:pointer;">
+                                <span class="system-float__label">💓 Heartbeat</span>
+                                <span class="system-float__value" id="sys-heartbeat-status">—</span>
+                            </div>
+                            <div class="system-float__row system-float__row--countdown" data-modal-section="heartbeat"
+                                style="cursor:pointer;">
+                                <span class="system-float__label" style="font-size:9px;opacity:0.7;">⏱ Next fire</span>
+                                <span class="system-float__value system-float__countdown"
+                                    id="sys-heartbeat-countdown">—</span>
+                            </div>
+                            <div class="system-float__row" data-modal-section="memory" style="cursor:pointer;">
+                                <span class="system-float__label">🧠 Memory</span>
+                                <span class="system-float__value" id="sys-memory-status">—</span>
+                            </div>
+                            <div class="system-float__row" data-modal-section="skills" style="cursor:pointer;">
+                                <span class="system-float__label">📦 Skills</span>
+                                <span class="system-float__value" id="sys-skills-status">—</span>
+                            </div>
+                            <div class="system-float__row" data-modal-section="mcps" style="cursor:pointer;">
+                                <span class="system-float__label">🔌 MCP</span>
+                                <span class="system-float__value" id="sys-mcp-status">—</span>
+                            </div>
+                            <div class="system-float__row" data-modal-section="rag" style="cursor:pointer;">
+                                <span class="system-float__label">📄 RAG</span>
+                                <span class="system-float__value" id="sys-rag-status">—</span>
+                            </div>
+                            <div class="system-float__row">
+                                <span class="system-float__label">📡 SSE</span>
+                                <span class="system-float__value" id="sys-sse-status">—</span>
+                            </div>
+                        </div>
+
+                        <!-- HITL floating card -->
+                        <div class="hitl-float" id="hitl-float" style="display:none;">
+                            <div class="hitl-float__title" id="hitl-card-title">⚠️ HITL Request</div>
+                            <div class="hitl-float__detail" id="hitl-card-detail"></div>
+                            <textarea id="hitl-input" class="hitl-float__input" placeholder="Your response…"></textarea>
+                            <button class="hitl-float__btn" id="btn-hitl-respond">Send Response</button>
+                        </div>
+
+                        <!-- ═══ RAG Context Overlay (floating, near node) ═══ -->
+                        <div class="rag-overlay" id="rag-overlay" style="display:none;">
+                            <div class="rag-overlay__header">
+                                <span class="rag-overlay__title">📄 RAG Context</span>
+                                <button class="rag-overlay__close" id="btn-rag-overlay-close">✕</button>
+                            </div>
+                            <div class="rag-overlay__content" id="rag-overlay-content"></div>
+                        </div>
+
+                        <!-- ═══ Ingestion Progress Indicator ═══ -->
+                        <div class="ingestion-indicator" id="ingestion-indicator" style="display:none;">
+                            <div class="ingestion-indicator__label" id="ingestion-label">Uploading…</div>
+                            <div class="ingestion-indicator__bar">
+                                <div class="ingestion-indicator__fill" id="ingestion-fill"></div>
+                            </div>
+                        </div>
+                    </div>
+
+
+                </div>
+
+                <!-- ═══ Canvas Node Drawer (right-side, flex sibling — pushes content) ═══ -->
+                <div class="canvas-drawer" id="canvas-drawer">
+                    <div class="canvas-drawer__header">
+                        <div class="canvas-drawer__title">
+                            <span class="canvas-drawer__dot" id="drawer-dot"></span>
+                            <span id="drawer-title">Node Details</span>
+                        </div>
+                        <button class="canvas-drawer__close" id="btn-drawer-close">✕</button>
+                    </div>
+                    <div class="canvas-drawer__content" id="drawer-content">
+                        <!-- Filled dynamically: Skills, MCPs, RAG sections -->
+                    </div>
+                </div>
+            </main>
+        </div>
+    </div>
+
+    <!-- ═══ Live Call Overlay ═══ -->
+    <div class="call-overlay" id="call-overlay">
+        <div class="call-card">
+            <div class="call-card__avatar" id="call-avatar">🦀</div>
+            <div class="call-card__label">BaseClaw Live Call</div>
+            <div class="call-card__status" id="call-status">Connecting…</div>
+            <div class="call-card__timer" id="call-timer">00:00</div>
+            <div class="call-card__waveform" id="call-waveform"></div>
+            <div class="call-card__actions">
+                <button class="btn-call-action btn-call-mute" id="btn-call-mute" data-tooltip="Mute">🔇</button>
+                <button class="btn-call-action btn-call-end" id="btn-call-end" data-tooltip="End call">📕</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ═══ Node Inspector Overlay ═══ -->
+    <div class="node-inspector-overlay" id="node-inspector-overlay">
+        <div class="node-inspector-panel">
+            <div class="node-inspector-panel__header">
+                <div class="node-inspector-panel__title">
+                    <span class="node-inspector-panel__dot" id="inspector-dot"></span>
+                    <span id="inspector-title">Node Details</span>
+                </div>
+                <div class="node-inspector-panel__actions">
+                    <button class="node-inspector-panel__view-btn node-inspector-panel__view-btn--active"
+                        id="btn-view-tree" data-view="tree">🌳 Tree</button>
+                    <button class="node-inspector-panel__view-btn" id="btn-view-json" data-view="json">{ }
+                        JSON</button>
+                    <button class="node-inspector-panel__close" id="btn-inspector-close">✕</button>
+                </div>
+            </div>
+            <div class="node-inspector-panel__meta" id="inspector-meta"></div>
+            <div class="node-inspector-panel__content" id="inspector-content"></div>
+        </div>
+    </div>
+
+    <!-- ═══ Drag & Drop Overlay ═══ -->
+    <div class="drag-overlay" id="drag-overlay">
+        <div class="drag-overlay__text">Drop files here to attach</div>
+    </div>
+
+    <!-- Hidden file input -->
+    <input type="file" id="file-input" multiple style="display:none">
+
+    <!-- Health panel hidden refs for HealthPoller JS -->
+    <div id="health-panel-content" style="display:none;">
+        <div id="health-system"></div>
+        <div id="health-voice"></div>
+        <div id="health-heartbeat"></div>
+        <div id="health-hitl"></div>
+    </div>
+    <!-- System Inspector Modal -->
+    <div id="system-modal-overlay" class="sys-modal-overlay" style="display:none;">
+        <div class="sys-modal">
+            <div class="sys-modal__header">
+                <span class="sys-modal__title">⚙️ System Inspector</span>
+                <button class="sys-modal__close" id="sys-modal-close">✕</button>
+            </div>
+            <div class="sys-modal__body">
+                <nav class="sys-modal__nav" id="sys-modal-nav"></nav>
+                <div class="sys-modal__content" id="sys-modal-content"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- BaseClaw API URL — change this to point at your running BaseClaw server -->
+    <script>window.__BASECLAW_API_URL = 'http://localhost:3000';</script>
+    <script src="/app.js"></script>
+</body>
+
+</html>
