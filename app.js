@@ -475,6 +475,15 @@ class ChatManager {
 
     addTypingIndicator() {
         this.hideEmptyState();
+        // Safety: if a previous thinking container is still active, finalize it.
+        if (this._activeThinkingContainer) {
+            this.collapseThinkingSteps();
+        }
+        if (this._thinkingTimer) {
+            clearInterval(this._thinkingTimer);
+            this._thinkingTimer = null;
+        }
+
         // Create a unique thinking steps container for this message
         const container = document.createElement('div');
         container.className = 'thinking-steps';
@@ -501,6 +510,10 @@ class ChatManager {
     }
 
     addThinkingStep(data) {
+        if (!this._activeThinkingContainer) {
+            this.addTypingIndicator();
+        }
+
         const container = this._activeThinkingContainer;
         if (!container) return;
 
@@ -609,7 +622,6 @@ class ChatManager {
         }
 
         // Make it visually complete
-        const header = container.querySelector('.thinking-steps__header');
         const body = container.querySelector('.thinking-steps__body');
         const spinner = container.querySelector('.thinking-steps__spinner');
         const title = container.querySelector('.thinking-steps__title');
@@ -628,18 +640,9 @@ class ChatManager {
             title.textContent = `✓ Completed in ${duration} · ${stepCount} step${stepCount !== 1 ? 's' : ''}`;
         }
 
-        // Keep steps visible — user can manually collapse via header click
-
-        // Click header to expand/collapse steps
-        if (header) {
-            header.style.cursor = 'pointer';
-            header.addEventListener('click', () => {
-                const isCollapsed = body?.classList.contains('thinking-steps__body--collapsed');
-                body?.classList.toggle('thinking-steps__body--collapsed');
-                container.classList.toggle('thinking-steps--expanded', isCollapsed);
-                this.scrollToBottom();
-            });
-        }
+        // Keep traces expanded and visible after completion.
+        body?.classList.remove('thinking-steps__body--collapsed');
+        container.classList.add('thinking-steps--expanded');
 
         // Clear reference
         this._activeThinkingContainer = null;
@@ -696,6 +699,7 @@ class ChatManager {
                 });
 
                 if (!res.ok) {
+                    this.collapseThinkingSteps();
                     this.removeTypingIndicator();
                     const err = await res.json().catch(() => ({}));
                     this.addMessage('system', `Error: ${err.error || res.statusText}`);
@@ -708,6 +712,34 @@ class ChatManager {
                 const reader = res.body.getReader();
                 const decoder = new TextDecoder();
                 let buffer = '';
+                const processSSEBlock = (block) => {
+                    if (!block || !block.trim()) return;
+
+                    const lines = block.split(/\r?\n/);
+                    let eventName = null;
+                    const dataLines = [];
+
+                    for (const rawLine of lines) {
+                        const line = rawLine.trimEnd();
+                        if (!line || line.startsWith(':')) continue;
+                        if (line.startsWith('event:')) {
+                            eventName = line.slice(6).trim();
+                            continue;
+                        }
+                        if (line.startsWith('data:')) {
+                            dataLines.push(line.slice(5).trimStart());
+                        }
+                    }
+
+                    if (!eventName || dataLines.length === 0) return;
+
+                    try {
+                        const data = JSON.parse(dataLines.join('\n'));
+                        this.handleSSEEvent(eventName, data);
+                    } catch (err) {
+                        console.warn('[SSE] Failed to parse event payload:', err);
+                    }
+                };
 
                 while (true) {
                     const { done, value } = await reader.read();
@@ -715,24 +747,25 @@ class ChatManager {
 
                     buffer += decoder.decode(value, { stream: true });
 
-                    // Process complete SSE messages
-                    const lines = buffer.split('\n');
-                    buffer = lines.pop(); // Keep incomplete line in buffer
-
-                    let currentEvent = null;
-                    for (const line of lines) {
-                        if (line.startsWith('event: ')) {
-                            currentEvent = line.slice(7).trim();
-                        } else if (line.startsWith('data: ') && currentEvent) {
-                            try {
-                                const data = JSON.parse(line.slice(6));
-                                this.handleSSEEvent(currentEvent, data);
-                            } catch { }
-                            currentEvent = null;
-                        }
+                    // Process complete SSE event blocks (terminated by a blank line).
+                    const blocks = buffer.split(/\r?\n\r?\n/);
+                    buffer = blocks.pop() ?? '';
+                    for (const block of blocks) {
+                        processSSEBlock(block);
                     }
                 }
+
+                // Flush any final buffered event block.
+                if (buffer.trim().length > 0) {
+                    processSSEBlock(buffer);
+                }
+
+                // Safety fallback: if stream ends without a done/error event, finalize trace UI.
+                if (this._activeThinkingContainer) {
+                    this.collapseThinkingSteps();
+                }
             } catch (err) {
+                this.collapseThinkingSteps();
                 this.removeTypingIndicator();
                 this.addMessage('system', `Network error: ${err.message}`);
             }
@@ -3438,4 +3471,3 @@ class SystemModal {
         return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
     }
 }
-
