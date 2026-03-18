@@ -47,6 +47,12 @@
         <div class="main-content">
             <!-- ── Chat Sidebar (Left) ── -->
             <aside class="chat-sidebar">
+                <div class="chat-sidebar__header">
+                    <span class="chat-sidebar__label">Chat</span>
+                    <button class="chat-sidebar__panel-toggle" id="btn-open-panel" data-tooltip="Open panel">
+                        <span class="chat-sidebar__panel-toggle-arrow" id="panel-toggle-arrow">▶</span>
+                    </button>
+                </div>
                 <div class="chat-messages" id="chat-messages">
                     <div class="empty-state" id="empty-state">
                         <div class="empty-state__icon">🦀</div>
@@ -156,6 +162,19 @@
                     </div>
                     <div class="canvas-drawer__content" id="drawer-content">
                         <!-- Filled dynamically: Skills, MCPs, RAG sections -->
+                    </div>
+                </div>
+
+                <!-- ═══ Floating Canvas Panel (overlay on canvas area) ═══ -->
+                <div class="canvas-panel-overlay" id="canvas-panel-overlay">
+                    <div class="canvas-panel" id="canvas-panel">
+                        <div class="canvas-panel__header">
+                            <span class="canvas-panel__title">Panel</span>
+                            <button class="canvas-panel__close" id="btn-panel-close">✕</button>
+                        </div>
+                        <div class="canvas-panel__content" id="canvas-panel-content">
+                            <!-- Content TBD — will be discussed next -->
+                        </div>
                     </div>
                 </div>
             </main>

@@ -2682,6 +2682,570 @@ class InspectorManager {
 // ═══════════════════════════════════════════════════════════
 // Bootstrap
 // ═══════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════
+// Widget Manager — Agent-driven panel widgets
+// ═══════════════════════════════════════════════════════════
+
+class WidgetManager {
+    constructor() {
+        this.contentEl = document.getElementById('canvas-panel-content');
+        this.panelTitle = document.querySelector('.canvas-panel__title');
+        this.widgets = [];
+        this._widgetCounter = 0;
+        this._showEmptyState();
+    }
+
+    /** Push a new widget into the panel and auto-open it */
+    pushWidget(type, data, onComplete) {
+        this._hideEmptyState();
+
+        const id = `widget-${++this._widgetCounter}`;
+        let html = '';
+
+        switch (type) {
+            case 'ideation-question':
+                html = this._renderIdeationWidget(id, data);
+                break;
+            case 'planning-tracker':
+                html = this._renderPlanningWidget(id, data);
+                break;
+            case 'reviewer-auth':
+                html = this._renderReviewerAuthWidget(id, data);
+                break;
+            case 'reviewer-walkthrough':
+                html = this._renderWalkthroughWidget(id, data);
+                break;
+            default:
+                console.warn(`[WidgetManager] Unknown widget type: ${type}`);
+                return null;
+        }
+
+        const wrapper = document.createElement('div');
+        wrapper.innerHTML = html;
+        const widgetEl = wrapper.firstElementChild;
+        this.contentEl.prepend(widgetEl);
+
+        const widget = { id, type, data, el: widgetEl, onComplete };
+        this.widgets.push(widget);
+
+        // Wire up interactivity
+        this._wireWidget(widget);
+
+        // Update panel header
+        this._updatePanelHeader(type);
+
+        // Auto-open the panel
+        if (window.openCanvasPanel) window.openCanvasPanel();
+
+        return id;
+    }
+
+    removeWidget(id) {
+        const idx = this.widgets.findIndex(w => w.id === id);
+        if (idx === -1) return;
+        const widget = this.widgets[idx];
+        widget.el.remove();
+        this.widgets.splice(idx, 1);
+        if (this.widgets.length === 0) this._showEmptyState();
+    }
+
+    clearWidgets() {
+        this.widgets.forEach(w => w.el.remove());
+        this.widgets = [];
+        this._showEmptyState();
+    }
+
+    _showEmptyState() {
+        if (!this.contentEl) return;
+        if (!this.contentEl.querySelector('.panel-empty')) {
+            this.contentEl.innerHTML = `
+                <div class="panel-empty">
+                    <div class="panel-empty__icon">📋</div>
+                    <div class="panel-empty__text">No active widgets</div>
+                </div>
+            `;
+        }
+    }
+
+    _hideEmptyState() {
+        const empty = this.contentEl?.querySelector('.panel-empty');
+        if (empty) empty.remove();
+    }
+
+    _updatePanelHeader(type) {
+        if (!this.panelTitle) return;
+        const labels = {
+            'ideation-question': '💡 Ideation',
+            'planning-tracker': '📋 Planning',
+            'reviewer-auth': '🔍 Review',
+            'reviewer-walkthrough': '🔍 Walkthrough',
+        };
+        this.panelTitle.textContent = labels[type] || 'Panel';
+    }
+
+    _timestamp() {
+        return new Date().toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' });
+    }
+
+    // ── Ideation Widget: Multi-choice questions one by one ──
+
+    _renderIdeationWidget(id, data) {
+        const { questions } = data; // [{question, options}]
+        const q = questions[0];
+        const progressText = questions.length > 1 ? `Question 1 of ${questions.length}` : '';
+
+        const optionsHtml = q.options.map((opt, i) =>
+            `<div class="widget-option" data-index="${i}">
+                <div class="widget-option__radio"></div>
+                <span class="widget-option__label">${escapeHtml(opt)}</span>
+            </div>`
+        ).join('');
+
+        return `
+            <div class="panel-widget panel-widget--ideation" id="${id}" data-current-q="0" data-total-q="${questions.length}">
+                <div class="panel-widget__header">
+                    <div class="panel-widget__agent">
+                        <div class="panel-widget__agent-dot" style="background:#a855f7;box-shadow:0 0 6px rgba(168,85,247,0.4)"></div>
+                        <span style="color:#a855f7">Ideation Agent</span>
+                    </div>
+                    <span class="panel-widget__timestamp">${this._timestamp()}</span>
+                </div>
+                <div class="panel-widget__body">
+                    ${progressText ? `<div class="widget-question__progress">${progressText}</div>` : ''}
+                    <div class="widget-question__text">${escapeHtml(q.question)}</div>
+                    <div class="widget-options">${optionsHtml}
+                        <div class="widget-option widget-option--write" data-index="__write">
+                            <div class="widget-option__radio"></div>
+                            <span class="widget-option__label">✏️ Write your own answer</span>
+                        </div>
+                    </div>
+                    <div class="widget-write-input">
+                        <textarea placeholder="Type your answer…"></textarea>
+                    </div>
+                    <div class="widget-submit">
+                        <button class="widget-submit__btn">Submit</button>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    _wireIdeationWidget(widget) {
+        const el = widget.el;
+        const allQuestions = widget.data.questions;
+        const answers = [];
+
+        const wireCurrentQuestion = () => {
+            const options = el.querySelectorAll('.widget-option');
+            const submitBtn = el.querySelector('.widget-submit__btn');
+            const writeInput = el.querySelector('.widget-write-input');
+            const writeTextarea = writeInput?.querySelector('textarea');
+            let selected = null;
+
+            options.forEach(opt => {
+                opt.addEventListener('click', () => {
+                    options.forEach(o => o.classList.remove('widget-option--selected'));
+                    opt.classList.add('widget-option--selected');
+                    selected = opt.dataset.index;
+
+                    if (selected === '__write') {
+                        writeInput.classList.add('widget-write-input--visible');
+                        writeTextarea?.focus();
+                    } else {
+                        writeInput.classList.remove('widget-write-input--visible');
+                    }
+
+                    submitBtn.classList.add('widget-submit__btn--enabled');
+                });
+            });
+
+            // Enable submit when write-your-own has text
+            writeTextarea?.addEventListener('input', () => {
+                if (selected === '__write' && writeTextarea.value.trim()) {
+                    submitBtn.classList.add('widget-submit__btn--enabled');
+                }
+            });
+
+            submitBtn.addEventListener('click', () => {
+                if (!submitBtn.classList.contains('widget-submit__btn--enabled')) return;
+
+                let answer;
+                if (selected === '__write') {
+                    answer = writeTextarea?.value.trim() || '';
+                    if (!answer) return;
+                } else {
+                    const currentQ = parseInt(el.dataset.currentQ);
+                    answer = allQuestions[currentQ].options[parseInt(selected)];
+                }
+
+                answers.push(answer);
+                const nextQ = parseInt(el.dataset.currentQ) + 1;
+
+                if (nextQ < allQuestions.length) {
+                    // Advance to next question
+                    el.dataset.currentQ = nextQ;
+                    this._renderNextQuestion(el, allQuestions, nextQ);
+                } else {
+                    // All done
+                    el.classList.add('panel-widget--completed');
+                    if (widget.onComplete) widget.onComplete(answers);
+                }
+            });
+        };
+
+        wireCurrentQuestion();
+    }
+
+    _renderNextQuestion(el, questions, idx) {
+        const q = questions[idx];
+        const body = el.querySelector('.panel-widget__body');
+        const progress = questions.length > 1 ? `Question ${idx + 1} of ${questions.length}` : '';
+
+        const optionsHtml = q.options.map((opt, i) =>
+            `<div class="widget-option" data-index="${i}">
+                <div class="widget-option__radio"></div>
+                <span class="widget-option__label">${escapeHtml(opt)}</span>
+            </div>`
+        ).join('');
+
+        body.innerHTML = `
+            ${progress ? `<div class="widget-question__progress">${progress}</div>` : ''}
+            <div class="widget-question__text">${escapeHtml(q.question)}</div>
+            <div class="widget-options">${optionsHtml}
+                <div class="widget-option widget-option--write" data-index="__write">
+                    <div class="widget-option__radio"></div>
+                    <span class="widget-option__label">✏️ Write your own answer</span>
+                </div>
+            </div>
+            <div class="widget-write-input">
+                <textarea placeholder="Type your answer…"></textarea>
+            </div>
+            <div class="widget-submit">
+                <button class="widget-submit__btn">Submit</button>
+            </div>
+        `;
+
+        // Re-wire for the new question
+        const widget = this.widgets.find(w => w.el === el);
+        if (widget) this._wireIdeationWidget(widget);
+    }
+
+    // ── Planning Widget ──
+
+    _renderPlanningWidget(id, data) {
+        const { title, steps } = data; // [{title, description, status: 'pending'|'active'|'done'}]
+
+        const stepsHtml = steps.map((step, i) => {
+            const statusClass = `widget-plan__step--${step.status || 'pending'}`;
+            let dotContent = '';
+            if (step.status === 'done') dotContent = '✓';
+            else if (step.status === 'active') dotContent = '◉';
+            else dotContent = `${i + 1}`;
+
+            return `
+                <div class="widget-plan__step ${statusClass}">
+                    <div class="widget-plan__step-dot">${dotContent}</div>
+                    <div class="widget-plan__step-info">
+                        <div class="widget-plan__step-title">${escapeHtml(step.title)}</div>
+                        ${step.description ? `<div class="widget-plan__step-desc">${escapeHtml(step.description)}</div>` : ''}
+                    </div>
+                </div>
+            `;
+        }).join('');
+
+        return `
+            <div class="panel-widget panel-widget--planning" id="${id}">
+                <div class="panel-widget__header">
+                    <div class="panel-widget__agent">
+                        <div class="panel-widget__agent-dot" style="background:#10b981;box-shadow:0 0 6px rgba(16,185,129,0.4)"></div>
+                        <span style="color:#10b981">Planning Agent</span>
+                    </div>
+                    <span class="panel-widget__timestamp">${this._timestamp()}</span>
+                </div>
+                <div class="panel-widget__body">
+                    <div class="widget-plan__title">${escapeHtml(title)}</div>
+                    <div class="widget-plan__steps">${stepsHtml}</div>
+                </div>
+            </div>
+        `;
+    }
+
+    /** Update a step's status in an existing planning widget */
+    updatePlanStep(widgetId, stepIndex, newStatus) {
+        const widget = this.widgets.find(w => w.id === widgetId);
+        if (!widget) return;
+        const steps = widget.el.querySelectorAll('.widget-plan__step');
+        const step = steps[stepIndex];
+        if (!step) return;
+
+        step.className = `widget-plan__step widget-plan__step--${newStatus}`;
+        const dot = step.querySelector('.widget-plan__step-dot');
+        if (newStatus === 'done') dot.textContent = '✓';
+        else if (newStatus === 'active') dot.textContent = '◉';
+        else dot.textContent = `${stepIndex + 1}`;
+    }
+
+    // ── Reviewer Auth Widget ──
+
+    _renderReviewerAuthWidget(id, data) {
+        const { reason, question, options } = data;
+
+        // If there are options, render as multi-choice (like ideation)
+        if (options && options.length > 0) {
+            const optionsHtml = options.map((opt, i) =>
+                `<div class="widget-option" data-index="${i}">
+                    <div class="widget-option__radio"></div>
+                    <span class="widget-option__label">${escapeHtml(opt)}</span>
+                </div>`
+            ).join('');
+
+            return `
+                <div class="panel-widget panel-widget--reviewer" id="${id}" data-subtype="question">
+                    <div class="panel-widget__header">
+                        <div class="panel-widget__agent">
+                            <div class="panel-widget__agent-dot" style="background:#ef4444;box-shadow:0 0 6px rgba(239,68,68,0.4)"></div>
+                            <span style="color:#ef4444">Reviewer Agent</span>
+                        </div>
+                        <span class="panel-widget__timestamp">${this._timestamp()}</span>
+                    </div>
+                    <div class="panel-widget__body">
+                        <div class="widget-question__text">${escapeHtml(question || reason)}</div>
+                        <div class="widget-options">${optionsHtml}
+                            <div class="widget-option widget-option--write" data-index="__write">
+                                <div class="widget-option__radio"></div>
+                                <span class="widget-option__label">✏️ Write your own answer</span>
+                            </div>
+                        </div>
+                        <div class="widget-write-input">
+                            <textarea placeholder="Type your answer…"></textarea>
+                        </div>
+                        <div class="widget-submit">
+                            <button class="widget-submit__btn">Submit</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        // Default: authorize/reject card
+        return `
+            <div class="panel-widget panel-widget--reviewer" id="${id}" data-subtype="auth">
+                <div class="panel-widget__header">
+                    <div class="panel-widget__agent">
+                        <div class="panel-widget__agent-dot" style="background:#ef4444;box-shadow:0 0 6px rgba(239,68,68,0.4)"></div>
+                        <span style="color:#ef4444">Reviewer Agent</span>
+                    </div>
+                    <span class="panel-widget__timestamp">${this._timestamp()}</span>
+                </div>
+                <div class="panel-widget__body">
+                    <div class="widget-auth__reason">⚠️ ${escapeHtml(reason)}</div>
+                    <div class="widget-auth__actions">
+                        <button class="widget-auth__btn widget-auth__btn--approve" data-action="approve">✓ Approve</button>
+                        <button class="widget-auth__btn widget-auth__btn--reject" data-action="reject">✕ Reject</button>
+                        <button class="widget-auth__btn widget-auth__btn--feedback" data-action="feedback">💬 Feedback</button>
+                    </div>
+                    <div class="widget-auth__feedback">
+                        <textarea placeholder="Write your feedback…"></textarea>
+                        <div class="widget-auth__feedback-submit">
+                            <button>Send Feedback</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    _wireReviewerAuthWidget(widget) {
+        const el = widget.el;
+        const subtype = el.dataset.subtype;
+
+        if (subtype === 'question') {
+            // Same interaction as ideation — reuse wiring
+            this._wireIdeationWidget(widget);
+            return;
+        }
+
+        // Auth subtype: approve/reject/feedback
+        const buttons = el.querySelectorAll('.widget-auth__btn');
+        const feedbackEl = el.querySelector('.widget-auth__feedback');
+        const feedbackTextarea = feedbackEl?.querySelector('textarea');
+        const feedbackSubmitBtn = feedbackEl?.querySelector('button');
+
+        buttons.forEach(btn => {
+            btn.addEventListener('click', () => {
+                const action = btn.dataset.action;
+
+                if (action === 'feedback') {
+                    feedbackEl?.classList.add('widget-auth__feedback--visible');
+                    feedbackTextarea?.focus();
+                    return;
+                }
+
+                el.classList.add('panel-widget--completed');
+                if (widget.onComplete) widget.onComplete({ action, feedback: null });
+            });
+        });
+
+        feedbackSubmitBtn?.addEventListener('click', () => {
+            const text = feedbackTextarea?.value.trim();
+            if (!text) return;
+            el.classList.add('panel-widget--completed');
+            if (widget.onComplete) widget.onComplete({ action: 'feedback', feedback: text });
+        });
+    }
+
+    // ── Reviewer Walkthrough Widget ──
+
+    _renderWalkthroughWidget(id, data) {
+        const { summary, sections } = data; // [{title, content, status: 'success'|'warning'|'error'}]
+
+        const sectionsHtml = sections.map((sec, i) => `
+            <div class="widget-walkthrough__section" data-section="${i}">
+                <div class="widget-walkthrough__section-header">
+                    <span class="widget-walkthrough__section-title">
+                        ${escapeHtml(sec.title)}
+                    </span>
+                    <div style="display:flex;align-items:center;gap:6px;">
+                        ${sec.status ? `<span class="widget-walkthrough__section-status widget-walkthrough__section-status--${sec.status}">${sec.status}</span>` : ''}
+                        <span class="widget-walkthrough__section-toggle">▶</span>
+                    </div>
+                </div>
+                <div class="widget-walkthrough__section-body">${sec.content}</div>
+            </div>
+        `).join('');
+
+        return `
+            <div class="panel-widget panel-widget--reviewer" id="${id}">
+                <div class="panel-widget__header">
+                    <div class="panel-widget__agent">
+                        <div class="panel-widget__agent-dot" style="background:#ef4444;box-shadow:0 0 6px rgba(239,68,68,0.4)"></div>
+                        <span style="color:#ef4444">Reviewer Agent</span>
+                    </div>
+                    <span class="panel-widget__timestamp">${this._timestamp()}</span>
+                </div>
+                <div class="panel-widget__body">
+                    <div class="widget-walkthrough__summary">${escapeHtml(summary)}</div>
+                    <div class="widget-walkthrough__sections">${sectionsHtml}</div>
+                </div>
+            </div>
+        `;
+    }
+
+    _wireWalkthroughWidget(widget) {
+        const sections = widget.el.querySelectorAll('.widget-walkthrough__section-header');
+        sections.forEach(header => {
+            header.addEventListener('click', () => {
+                header.parentElement.classList.toggle('widget-walkthrough__section--expanded');
+            });
+        });
+    }
+
+    // ── Wire dispatcher ──
+
+    _wireWidget(widget) {
+        switch (widget.type) {
+            case 'ideation-question':
+                this._wireIdeationWidget(widget);
+                break;
+            case 'reviewer-auth':
+                this._wireReviewerAuthWidget(widget);
+                break;
+            case 'reviewer-walkthrough':
+                this._wireWalkthroughWidget(widget);
+                break;
+            // planning-tracker is static, no wiring needed
+        }
+    }
+}
+
+// ── Demo functions for testing widgets ──
+function demoIdeationWidget() {
+    if (!window.__widgetManager) return;
+    window.__widgetManager.pushWidget('ideation-question', {
+        questions: [
+            {
+                question: 'What is the primary goal of your project?',
+                options: [
+                    'Build a new product from scratch',
+                    'Improve an existing product',
+                    'Automate a workflow',
+                    'Research and prototype',
+                ],
+            },
+            {
+                question: 'Who is your target audience?',
+                options: [
+                    'Developers / Engineers',
+                    'Business users / Managers',
+                    'End consumers',
+                    'Internal team',
+                ],
+            },
+            {
+                question: 'What is your timeline?',
+                options: [
+                    'This week',
+                    '2-4 weeks',
+                    '1-3 months',
+                    'No fixed deadline',
+                ],
+            },
+        ],
+    }, (answers) => {
+        console.log('[Demo] Ideation answers:', answers);
+    });
+}
+
+function demoPlanningWidget() {
+    if (!window.__widgetManager) return;
+    const wId = window.__widgetManager.pushWidget('planning-tracker', {
+        title: 'Implementation Plan: User Authentication',
+        steps: [
+            { title: 'Design database schema', description: 'Define user table, sessions, and OAuth providers', status: 'done' },
+            { title: 'Implement auth endpoints', description: 'Login, register, logout, refresh token', status: 'active' },
+            { title: 'Add middleware guards', description: 'Protect routes with JWT validation', status: 'pending' },
+            { title: 'Write integration tests', description: 'Test all auth flows end-to-end', status: 'pending' },
+        ],
+    });
+    console.log('[Demo] Planning widget ID:', wId);
+}
+
+function demoReviewerAuthWidget() {
+    if (!window.__widgetManager) return;
+    window.__widgetManager.pushWidget('reviewer-auth', {
+        reason: 'The execution agent wants to deploy to production. This will affect live users. Please review and authorize.',
+    }, (result) => {
+        console.log('[Demo] Reviewer auth result:', result);
+    });
+}
+
+function demoReviewerQuestionWidget() {
+    if (!window.__widgetManager) return;
+    window.__widgetManager.pushWidget('reviewer-auth', {
+        question: 'The plan has some risk areas. How should we proceed?',
+        options: [
+            'Proceed as planned',
+            'Add more error handling first',
+            'Scale down to MVP scope',
+            'Schedule a deeper review',
+        ],
+    }, (answers) => {
+        console.log('[Demo] Reviewer question answers:', answers);
+    });
+}
+
+function demoReviewerWalkthroughWidget() {
+    if (!window.__widgetManager) return;
+    window.__widgetManager.pushWidget('reviewer-walkthrough', {
+        summary: 'Execution completed: 3 tasks processed, 2 successful, 1 warning.',
+        sections: [
+            { title: '1. Database Migration', content: 'Created users table with 5 columns. Added indexes on email and created_at. Migration completed in 240ms.', status: 'success' },
+            { title: '2. API Endpoints', content: 'Implemented 4 endpoints: POST /auth/login, POST /auth/register, POST /auth/logout, POST /auth/refresh. All passing validation tests.', status: 'success' },
+            { title: '3. Rate Limiting', content: 'Rate limiter configured but Redis connection timed out during test. Falling back to in-memory store. May not persist across restarts.', status: 'warning' },
+        ],
+    });
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     const flowViz = new AgentFlowVisualizer('canvas-area');
     const chat = new ChatManager(flowViz);
@@ -2752,9 +3316,60 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
+    // ── Floating Canvas Panel ──────────────────────────────────
+    const panelOverlay = document.getElementById('canvas-panel-overlay');
+    const panelCloseBtn = document.getElementById('btn-panel-close');
+    const panelOpenBtn = document.getElementById('btn-open-panel');
+
+    function openCanvasPanel() {
+        panelOverlay?.classList.add('canvas-panel-overlay--active');
+        panelOpenBtn?.classList.add('chat-sidebar__panel-toggle--active');
+    }
+
+    function closeCanvasPanel() {
+        panelOverlay?.classList.remove('canvas-panel-overlay--active');
+        panelOpenBtn?.classList.remove('chat-sidebar__panel-toggle--active');
+    }
+
+    function toggleCanvasPanel() {
+        if (panelOverlay?.classList.contains('canvas-panel-overlay--active')) {
+            closeCanvasPanel();
+        } else {
+            openCanvasPanel();
+        }
+    }
+
+    panelCloseBtn?.addEventListener('click', closeCanvasPanel);
+    panelOpenBtn?.addEventListener('click', toggleCanvasPanel);
+
+    // Close on backdrop click (clicking the dark area outside the panel)
+    panelOverlay?.addEventListener('click', (e) => {
+        if (e.target === panelOverlay) closeCanvasPanel();
+    });
+
+    // Close on Escape key
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && panelOverlay?.classList.contains('canvas-panel-overlay--active')) {
+            closeCanvasPanel();
+        }
+    });
+
+    window.openCanvasPanel = openCanvasPanel;
+    window.closeCanvasPanel = closeCanvasPanel;
+    window.toggleCanvasPanel = toggleCanvasPanel;
+
+    // ── Widget Manager ───────────────────────────────────────
+    const widgetManager = new WidgetManager();
+    window.__widgetManager = widgetManager;
+    window.demoIdeationWidget = demoIdeationWidget;
+    window.demoPlanningWidget = demoPlanningWidget;
+    window.demoReviewerAuthWidget = demoReviewerAuthWidget;
+    window.demoReviewerQuestionWidget = demoReviewerQuestionWidget;
+    window.demoReviewerWalkthroughWidget = demoReviewerWalkthroughWidget;
+
     // Expose for debugging
     window.__nodeInspector = nodeInspector;
-    window.__baseclaw = { chat, voiceRecorder, fileAttacher, liveCall, hitlPanel, healthPoller, flowViz, nodeInspector, inspector, canvasDrawer, systemModal };
+    window.__baseclaw = { chat, voiceRecorder, fileAttacher, liveCall, hitlPanel, healthPoller, flowViz, nodeInspector, inspector, canvasDrawer, systemModal, widgetManager };
 });
 
 // ══════════════════════════════════════════════════════════════
