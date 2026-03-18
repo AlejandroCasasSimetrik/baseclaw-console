@@ -3436,6 +3436,18 @@ class InspectorManager {
         }
         // Also refresh file names in heartbeat
         this._refreshHeartbeatRAG();
+        this._refreshTaskCount();
+    }
+
+    _refreshTaskCount() {
+        fetch(`${API_BASE}/api/tasks/registry`).then(r => r.json()).then(data => {
+            const tasksEl = document.getElementById('sys-tasks-status');
+            const count = data.count || 0;
+            if (tasksEl) {
+                tasksEl.textContent = `${count} trained`;
+                tasksEl.className = 'system-float__value system-float__value--ok';
+            }
+        }).catch(() => { });
     }
 
     _refreshHeartbeatRAG() {
@@ -4216,9 +4228,15 @@ document.addEventListener('DOMContentLoaded', () => {
     window.demoReviewerQuestionWidget = demoReviewerQuestionWidget;
     window.demoReviewerWalkthroughWidget = demoReviewerWalkthroughWidget;
 
+    // ── Panel Tab Switching removed — tasks now in SystemModal ──
+
+    // ── Task Config Manager ───────────────────────────────────
+    const taskConfigManager = new TaskConfigManager();
+    window.__taskConfigManager = taskConfigManager;
+
     // Expose for debugging
     window.__nodeInspector = nodeInspector;
-    window.__baseclaw = { chat, voiceRecorder, fileAttacher, liveCall, hitlPanel, healthPoller, flowViz, nodeInspector, inspector, canvasDrawer, systemModal, widgetManager };
+    window.__baseclaw = { chat, voiceRecorder, fileAttacher, liveCall, hitlPanel, healthPoller, flowViz, nodeInspector, inspector, canvasDrawer, systemModal, widgetManager, taskConfigManager };
 });
 
 // ══════════════════════════════════════════════════════════════
@@ -4236,6 +4254,7 @@ class SystemModal {
             { id: 'heartbeat', icon: '💓', label: 'Heartbeat' },
             { id: 'skills', icon: '📦', label: 'Skills' },
             { id: 'mcps', icon: '🔌', label: 'MCPs' },
+            { id: 'tasks', icon: '📋', label: 'Tasks' },
             { id: 'rag', icon: '📄', label: 'RAG Files' },
             { id: 'prefs', icon: '👤', label: 'User Preferences' },
             { id: 'episodic', icon: '📖', label: 'Episodic Memory' },
@@ -4291,6 +4310,7 @@ class SystemModal {
                 case 'heartbeat': await this._renderHeartbeat(); break;
                 case 'skills': await this._renderSkills(); break;
                 case 'mcps': await this._renderMCPs(); break;
+                case 'tasks': await this._renderTasks(); break;
                 case 'rag': await this._renderRAGFiles(); break;
                 case 'prefs': await this._renderUserPreferences(); break;
                 case 'episodic': await this._renderEpisodic(); break;
@@ -4496,6 +4516,441 @@ class SystemModal {
                 ? `Show available skills (${availableSkills.length})`
                 : `Hide available skills`;
         });
+    }
+
+    async _renderTasks() {
+        // Load tasks, skills, and MCP tools from APIs
+        let tasks = [];
+        let skills = [];
+        let mcpTools = [];
+        try {
+            const res = await fetch(`${API_BASE}/api/tasks/registry`);
+            if (res.ok) { const d = await res.json(); tasks = d.tasks || []; }
+        } catch { }
+        try {
+            const res = await fetch(`${API_BASE}/api/skills/registry`);
+            if (res.ok) { const d = await res.json(); skills = d.skills || []; }
+        } catch { }
+        try {
+            const res = await fetch(`${API_BASE}/api/mcp/registry`);
+            if (res.ok) {
+                const d = await res.json();
+                const servers = d.servers || [];
+                servers.forEach(s => {
+                    (s.tools || []).forEach(t => {
+                        mcpTools.push({ id: t.name, name: t.name, server: s.name, description: t.description || '' });
+                    });
+                });
+            }
+        } catch { }
+
+        // Load workflows from localStorage
+        let workflows = [];
+        try {
+            const stored = localStorage.getItem('baseclaw_workflows');
+            workflows = stored ? JSON.parse(stored) : [];
+        } catch { }
+
+        // Update system-float count
+        const tasksStatusEl = document.getElementById('sys-tasks-status');
+        if (tasksStatusEl) tasksStatusEl.textContent = `${tasks.length} trained`;
+
+        const builtinTasks = tasks.filter(t => t.isBuiltIn);
+        const customTasks = tasks.filter(t => !t.isBuiltIn);
+
+        const taskCardHtml = (task) => {
+            const chips = [
+                ...(task.estimatedDuration ? [`<span class="task-card__chip task-card__chip--duration">⏱ ${escapeHtml(task.estimatedDuration)}</span>`] : []),
+                ...task.agentTypes.map(a => `<span class="task-card__chip task-card__chip--agent">${escapeHtml(a)}</span>`),
+                ...task.requiredSkills.map(s => `<span class="task-card__chip task-card__chip--skill">📦 ${escapeHtml(s)}</span>`),
+                ...task.requiredTools.map(t => `<span class="task-card__chip task-card__chip--tool">🔧 ${escapeHtml(t)}</span>`),
+            ].join('');
+
+            return `
+                <div class="task-card ${task.isBuiltIn ? '' : 'task-card--custom'}" data-task-id="${task.id}">
+                    <div class="task-card__top">
+                        <span class="task-card__name">${escapeHtml(task.name)}</span>
+                        <span class="task-card__badge task-card__badge--${task.category || 'general'}">${escapeHtml(task.category || 'general')}</span>
+                    </div>
+                    <div class="task-card__desc">${escapeHtml(task.description)}</div>
+                    <div class="task-card__meta">${chips}</div>
+                    <div class="task-card__actions">
+                        <button class="task-card__action-btn" data-task-edit="${task.id}">${task.isBuiltIn ? '✏️ Edit Copy' : '✏️ Edit'}</button>
+                        ${!task.isBuiltIn ? `<button class="task-card__action-btn task-card__action-btn--delete" data-task-delete="${task.id}">🗑 Delete</button>` : ''}
+                    </div>
+                </div>`;
+        };
+
+        const workflowHtml = workflows.map(wf => {
+            const steps = wf.taskIds.map((taskId, i) => {
+                const task = tasks.find(t => t.id === taskId);
+                const name = task ? task.name : taskId;
+                return `
+                    <div class="workflow-step">
+                        <span class="workflow-step__number">${i + 1}.</span>
+                        <span class="workflow-step__name">${escapeHtml(name)}</span>
+                        <div class="workflow-step__move">
+                            <button class="workflow-step__move-btn" data-wf-move="${wf.id}" data-task-id="${taskId}" data-dir="-1">↑</button>
+                            <button class="workflow-step__move-btn" data-wf-move="${wf.id}" data-task-id="${taskId}" data-dir="1">↓</button>
+                        </div>
+                        <span class="workflow-step__remove" data-wf-remove-task="${wf.id}" data-task-id="${taskId}">✕</span>
+                    </div>`;
+            }).join('');
+            return `
+                <div class="workflow-card" data-wf-id="${wf.id}">
+                    <div class="workflow-card__header">
+                        <input class="workflow-card__name-input" value="${escapeHtml(wf.name)}" data-wf-rename="${wf.id}">
+                        <div class="workflow-card__actions">
+                            <button class="workflow-card__btn workflow-card__btn--delete" data-wf-delete="${wf.id}">🗑</button>
+                        </div>
+                    </div>
+                    <div class="workflow-card__steps">${steps}</div>
+                    <button class="workflow-card__add-step" data-wf-add-task="${wf.id}">+ Add Task</button>
+                </div>`;
+        }).join('');
+
+        // Build datalists for skills and tools autocomplete
+        const skillOptions = skills.map(s => `<option value="${s.id}">${s.name || s.id}</option>`).join('');
+        const toolOptions = mcpTools.map(t => `<option value="${t.id}">${t.name}${t.server ? ` (${t.server})` : ''}</option>`).join('');
+
+        this.contentEl.innerHTML = `
+            <div class="task-config" style="padding:16px;">
+                <div class="task-library">
+                    <div class="task-library__header">
+                        <h3 class="task-library__title">Task Library</h3>
+                        <button class="task-library__add-btn" id="sys-btn-add-task">+ New Task</button>
+                    </div>
+
+                    <!-- New Task Form (hidden by default) -->
+                    <div class="task-form" id="sys-task-form" style="display:none;">
+                        <div class="task-form__field">
+                            <label>Name</label>
+                            <input type="text" id="sys-task-form-name" placeholder="e.g. Analyze User Feedback">
+                        </div>
+                        <div class="task-form__field">
+                            <label>Description</label>
+                            <textarea id="sys-task-form-desc" placeholder="What does this task accomplish?" rows="2"></textarea>
+                        </div>
+                        <div class="task-form__row">
+                            <div class="task-form__field task-form__field--half">
+                                <label>Category</label>
+                                <select id="sys-task-form-category">
+                                    <option value="analysis">Analysis</option>
+                                    <option value="development">Development</option>
+                                    <option value="creative">Creative</option>
+                                    <option value="review">Review</option>
+                                    <option value="operations">Operations</option>
+                                    <option value="integration">Integration</option>
+                                    <option value="custom">Custom</option>
+                                </select>
+                            </div>
+                            <div class="task-form__field task-form__field--half">
+                                <label>Est. Duration</label>
+                                <input type="text" id="sys-task-form-duration" placeholder="e.g. 15m">
+                            </div>
+                        </div>
+                        <div class="task-form__field">
+                            <label>Agent Types</label>
+                            <div class="task-form__checkboxes" id="sys-task-form-agents">
+                                <label class="task-form__checkbox"><input type="checkbox" value="ideation"> Ideation</label>
+                                <label class="task-form__checkbox"><input type="checkbox" value="planning"> Planning</label>
+                                <label class="task-form__checkbox"><input type="checkbox" value="execution" checked> Execution</label>
+                                <label class="task-form__checkbox"><input type="checkbox" value="reviewer"> Reviewer</label>
+                            </div>
+                        </div>
+                        <div class="task-form__field">
+                            <label>Required Skills</label>
+                            <div class="chip-input" id="sys-task-form-skills">
+                                <div class="chip-input__chips" id="sys-task-skills-chips"></div>
+                                <select class="chip-input__select" id="sys-task-skills-input">
+                                    <option value="">Select a skill…</option>
+                                    ${skills.map(s => `<option value="${s.id}">${s.name || s.id}</option>`).join('')}
+                                </select>
+                            </div>
+                        </div>
+                        <div class="task-form__field">
+                            <label>Required Tools <span class="task-form__hint">(from MCP servers)</span></label>
+                            <div class="chip-input" id="sys-task-form-tools">
+                                <div class="chip-input__chips" id="sys-task-tools-chips"></div>
+                                <select class="chip-input__select" id="sys-task-tools-input">
+                                    <option value="">Select a tool…</option>
+                                    ${mcpTools.map(t => `<option value="${t.id}">${t.name}${t.server ? ` (${t.server})` : ''}</option>`).join('')}
+                                    ${mcpTools.length === 0 ? '<option value="" disabled>No MCP tools available</option>' : ''}
+                                </select>
+                            </div>
+                        </div>
+                        <div class="task-form__actions">
+                            <button class="task-form__btn task-form__btn--save" id="sys-btn-save-task">Save Task</button>
+                            <button class="task-form__btn task-form__btn--cancel" id="sys-btn-cancel-task">Cancel</button>
+                        </div>
+                    </div>
+
+                    ${customTasks.length > 0 ? `
+                    <div class="sys-modal__section-header" style="margin-top:8px;">
+                        <h3 style="font-size:12px;">Custom Tasks</h3>
+                        <span class="sys-modal__count">${customTasks.length}</span>
+                    </div>` : ''}
+                    <div class="task-library__list">
+                        ${customTasks.map(taskCardHtml).join('')}
+                    </div>
+
+                    <div class="sys-modal__section-header" style="margin-top:12px;">
+                        <h3 style="font-size:12px;">Built-in Tasks</h3>
+                        <span class="sys-modal__count">${builtinTasks.length}</span>
+                    </div>
+                    <div class="task-library__list">
+                        ${builtinTasks.map(taskCardHtml).join('')}
+                    </div>
+                </div>
+
+                <div class="workflow-section">
+                    <div class="workflow-section__header">
+                        <h3 class="workflow-section__title">Workflows</h3>
+                        <button class="workflow-section__add-btn" id="sys-btn-add-workflow">+ New Workflow</button>
+                    </div>
+                    <div class="workflow-list" id="sys-workflow-list">
+                        ${workflows.length === 0 ? '<div class="workflow-list__empty">No workflows yet. Create one to organize tasks.</div>' : workflowHtml}
+                    </div>
+                </div>
+            </div>
+        `;
+
+        // === Bind all event handlers ===
+        this._taskFormState = { editingId: null, skillChips: [], toolChips: [], tasks, skills, workflows };
+
+        // Show form
+        document.getElementById('sys-btn-add-task')?.addEventListener('click', () => {
+            this._taskFormState.editingId = null;
+            this._taskFormState.skillChips = [];
+            this._taskFormState.toolChips = [];
+            document.getElementById('sys-task-form-name').value = '';
+            document.getElementById('sys-task-form-desc').value = '';
+            document.getElementById('sys-task-form-category').value = 'custom';
+            document.getElementById('sys-task-form-duration').value = '';
+            document.querySelectorAll('#sys-task-form-agents input').forEach(cb => cb.checked = cb.value === 'execution');
+            document.getElementById('sys-task-skills-chips').innerHTML = '';
+            document.getElementById('sys-task-tools-chips').innerHTML = '';
+            document.getElementById('sys-task-form').style.display = 'block';
+        });
+
+        // Cancel form
+        document.getElementById('sys-btn-cancel-task')?.addEventListener('click', () => {
+            document.getElementById('sys-task-form').style.display = 'none';
+        });
+
+        // Save task
+        document.getElementById('sys-btn-save-task')?.addEventListener('click', async () => {
+            const name = document.getElementById('sys-task-form-name').value.trim();
+            const desc = document.getElementById('sys-task-form-desc').value.trim();
+            if (!name || !desc) { alert('Name and description are required.'); return; }
+            const category = document.getElementById('sys-task-form-category').value;
+            const duration = document.getElementById('sys-task-form-duration').value.trim() || undefined;
+            const agentTypes = [...document.querySelectorAll('#sys-task-form-agents input:checked')].map(cb => cb.value);
+            const id = this._taskFormState.editingId || name.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '');
+            try {
+                const res = await fetch(`${API_BASE}/api/tasks/custom`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id, name, description: desc, agentTypes, requiredSkills: this._taskFormState.skillChips, requiredTools: this._taskFormState.toolChips, category, estimatedDuration: duration }),
+                });
+                if (res.ok) { await this._renderTasks(); } else { const e = await res.json(); alert(e.error); }
+            } catch (err) { alert(err.message); }
+        });
+
+        // Skill select
+        document.getElementById('sys-task-skills-input')?.addEventListener('change', (e) => {
+            const val = e.target.value;
+            if (val && !this._taskFormState.skillChips.includes(val)) {
+                this._taskFormState.skillChips.push(val);
+                this._refreshTaskChips();
+                this._refreshSelectOptions();
+            }
+            e.target.value = '';
+        });
+
+        // Tool select
+        document.getElementById('sys-task-tools-input')?.addEventListener('change', (e) => {
+            const val = e.target.value;
+            if (val && !this._taskFormState.toolChips.includes(val)) {
+                this._taskFormState.toolChips.push(val);
+                this._refreshTaskChips();
+                this._refreshSelectOptions();
+            }
+            e.target.value = '';
+        });
+
+        // Edit/delete task buttons
+        this.contentEl.querySelectorAll('[data-task-edit]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const task = tasks.find(t => t.id === btn.dataset.taskEdit);
+                if (!task) return;
+                // Built-in tasks: create a custom copy (clear editingId so save generates new ID)
+                // Custom tasks: edit in-place (keep editingId)
+                this._taskFormState.editingId = task.isBuiltIn ? null : task.id;
+                this._taskFormState.skillChips = [...(task.requiredSkills || [])];
+                this._taskFormState.toolChips = [...(task.requiredTools || [])];
+                document.getElementById('sys-task-form-name').value = task.isBuiltIn ? `${task.name} (Custom)` : task.name;
+                document.getElementById('sys-task-form-desc').value = task.description;
+                document.getElementById('sys-task-form-category').value = task.category || 'custom';
+                document.getElementById('sys-task-form-duration').value = task.estimatedDuration || '';
+                document.querySelectorAll('#sys-task-form-agents input').forEach(cb => cb.checked = task.agentTypes?.includes(cb.value));
+                this._refreshTaskChips();
+                this._refreshSelectOptions();
+                document.getElementById('sys-task-form').style.display = 'block';
+                // Scroll form into view
+                document.getElementById('sys-task-form').scrollIntoView({ behavior: 'smooth', block: 'start' });
+            });
+        });
+
+        this.contentEl.querySelectorAll('[data-task-delete]').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                if (!confirm(`Delete task "${btn.dataset.taskDelete}"?`)) return;
+                try {
+                    await fetch(`${API_BASE}/api/tasks/custom/${encodeURIComponent(btn.dataset.taskDelete)}`, { method: 'DELETE' });
+                    await this._renderTasks();
+                } catch (err) { alert(err.message); }
+            });
+        });
+
+        // Add workflow
+        document.getElementById('sys-btn-add-workflow')?.addEventListener('click', () => {
+            this._taskFormState.workflows.push({ id: `wf-${Date.now()}`, name: 'New Workflow', taskIds: [] });
+            localStorage.setItem('baseclaw_workflows', JSON.stringify(this._taskFormState.workflows));
+            this._renderTasks();
+        });
+
+        // Workflow: rename
+        this.contentEl.querySelectorAll('[data-wf-rename]').forEach(input => {
+            input.addEventListener('change', () => {
+                const wf = this._taskFormState.workflows.find(w => w.id === input.dataset.wfRename);
+                if (wf) { wf.name = input.value; localStorage.setItem('baseclaw_workflows', JSON.stringify(this._taskFormState.workflows)); }
+            });
+        });
+
+        // Workflow: delete
+        this.contentEl.querySelectorAll('[data-wf-delete]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                this._taskFormState.workflows = this._taskFormState.workflows.filter(w => w.id !== btn.dataset.wfDelete);
+                localStorage.setItem('baseclaw_workflows', JSON.stringify(this._taskFormState.workflows));
+                this._renderTasks();
+            });
+        });
+
+        // Workflow: move task
+        this.contentEl.querySelectorAll('[data-wf-move]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const wf = this._taskFormState.workflows.find(w => w.id === btn.dataset.wfMove);
+                if (!wf) return;
+                const idx = wf.taskIds.indexOf(btn.dataset.taskId);
+                const newIdx = idx + parseInt(btn.dataset.dir);
+                if (newIdx < 0 || newIdx >= wf.taskIds.length) return;
+                [wf.taskIds[idx], wf.taskIds[newIdx]] = [wf.taskIds[newIdx], wf.taskIds[idx]];
+                localStorage.setItem('baseclaw_workflows', JSON.stringify(this._taskFormState.workflows));
+                this._renderTasks();
+            });
+        });
+
+        // Workflow: remove task
+        this.contentEl.querySelectorAll('[data-wf-remove-task]').forEach(el => {
+            el.addEventListener('click', () => {
+                const wf = this._taskFormState.workflows.find(w => w.id === el.dataset.wfRemoveTask);
+                if (wf) {
+                    wf.taskIds = wf.taskIds.filter(t => t !== el.dataset.taskId);
+                    localStorage.setItem('baseclaw_workflows', JSON.stringify(this._taskFormState.workflows));
+                    this._renderTasks();
+                }
+            });
+        });
+
+        // Workflow: add task picker
+        this.contentEl.querySelectorAll('[data-wf-add-task]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const existing = btn.parentElement.querySelector('.workflow-task-picker');
+                if (existing) { existing.remove(); return; }
+                const wfId = btn.dataset.wfAddTask;
+                const wf = this._taskFormState.workflows.find(w => w.id === wfId);
+                const available = tasks.filter(t => !wf?.taskIds.includes(t.id));
+                const picker = document.createElement('div');
+                picker.className = 'workflow-task-picker';
+                picker.innerHTML = `
+                    <input class="workflow-task-picker__input" placeholder="Search tasks…" autofocus>
+                    <div class="workflow-task-picker__list">
+                        ${available.map(t => `<div class="workflow-task-picker__option" data-pick-task="${t.id}">${escapeHtml(t.name)}</div>`).join('')}
+                    </div>`;
+                btn.parentElement.appendChild(picker);
+                const input = picker.querySelector('.workflow-task-picker__input');
+                input.focus();
+                input.addEventListener('input', () => {
+                    const q = input.value.toLowerCase();
+                    picker.querySelectorAll('.workflow-task-picker__option').forEach(opt => {
+                        opt.style.display = opt.textContent.toLowerCase().includes(q) ? '' : 'none';
+                    });
+                });
+                picker.querySelector('.workflow-task-picker__list').addEventListener('click', (e) => {
+                    const opt = e.target.closest('[data-pick-task]');
+                    if (opt && wf) {
+                        wf.taskIds.push(opt.dataset.pickTask);
+                        localStorage.setItem('baseclaw_workflows', JSON.stringify(this._taskFormState.workflows));
+                        this._renderTasks();
+                    }
+                });
+                setTimeout(() => {
+                    const closePicker = (e) => { if (!picker.contains(e.target)) { picker.remove(); document.removeEventListener('click', closePicker); } };
+                    document.addEventListener('click', closePicker);
+                }, 100);
+            });
+        });
+    }
+
+    _refreshTaskChips() {
+        const skillEl = document.getElementById('sys-task-skills-chips');
+        const toolEl = document.getElementById('sys-task-tools-chips');
+        if (skillEl) {
+            skillEl.innerHTML = this._taskFormState.skillChips.map(s =>
+                `<span class="chip-input__chip chip-input__chip--skill">${escapeHtml(s)}<span class="chip-input__chip-remove" data-remove-skill="${s}">✕</span></span>`
+            ).join('');
+            skillEl.querySelectorAll('[data-remove-skill]').forEach(el => {
+                el.addEventListener('click', () => {
+                    this._taskFormState.skillChips = this._taskFormState.skillChips.filter(v => v !== el.dataset.removeSkill);
+                    this._refreshTaskChips();
+                    this._refreshSelectOptions();
+                });
+            });
+        }
+        if (toolEl) {
+            toolEl.innerHTML = this._taskFormState.toolChips.map(t =>
+                `<span class="chip-input__chip chip-input__chip--tool">${escapeHtml(t)}<span class="chip-input__chip-remove" data-remove-tool="${t}">✕</span></span>`
+            ).join('');
+            toolEl.querySelectorAll('[data-remove-tool]').forEach(el => {
+                el.addEventListener('click', () => {
+                    this._taskFormState.toolChips = this._taskFormState.toolChips.filter(v => v !== el.dataset.removeTool);
+                    this._refreshTaskChips();
+                    this._refreshSelectOptions();
+                });
+            });
+        }
+    }
+
+    _refreshSelectOptions() {
+        // Hide already-selected skills from the dropdown
+        const skillSelect = document.getElementById('sys-task-skills-input');
+        if (skillSelect) {
+            [...skillSelect.options].forEach(opt => {
+                if (opt.value) {
+                    opt.disabled = this._taskFormState.skillChips.includes(opt.value);
+                    opt.style.display = opt.disabled ? 'none' : '';
+                }
+            });
+        }
+        // Hide already-selected tools from the dropdown
+        const toolSelect = document.getElementById('sys-task-tools-input');
+        if (toolSelect) {
+            [...toolSelect.options].forEach(opt => {
+                if (opt.value) {
+                    opt.disabled = this._taskFormState.toolChips.includes(opt.value);
+                    opt.style.display = opt.disabled ? 'none' : '';
+                }
+            });
+        }
     }
 
     async _renderMCPs() {
@@ -4935,3 +5390,433 @@ class SystemModal {
         return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
     }
 }
+
+// ══════════════════════════════════════════════════════════════
+// Task Configuration Manager
+// ══════════════════════════════════════════════════════════════
+
+class TaskConfigManager {
+    constructor() {
+        this.listEl = document.getElementById('task-library-list');
+        this.formEl = document.getElementById('task-form');
+        this.workflowListEl = document.getElementById('workflow-list');
+        this.tasks = [];
+        this.skills = [];
+        this.workflows = this._loadWorkflows();
+        this._editingTaskId = null;
+        this._skillChips = [];
+        this._toolChips = [];
+        this._loaded = false;
+
+        this._bindEvents();
+    }
+
+    _bindEvents() {
+        // Add task button
+        document.getElementById('btn-add-task')?.addEventListener('click', () => this._showForm());
+
+        // Cancel form
+        document.getElementById('btn-cancel-task')?.addEventListener('click', () => this._hideForm());
+
+        // Save task
+        document.getElementById('btn-save-task')?.addEventListener('click', () => this._saveTask());
+
+        // Skill chip input
+        const skillInput = document.getElementById('task-skills-input');
+        skillInput?.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && skillInput.value.trim()) {
+                e.preventDefault();
+                this._addChip('skill', skillInput.value.trim());
+                skillInput.value = '';
+            }
+        });
+
+        // Tool chip input
+        const toolInput = document.getElementById('task-tools-input');
+        toolInput?.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && toolInput.value.trim()) {
+                e.preventDefault();
+                this._addChip('tool', toolInput.value.trim());
+                toolInput.value = '';
+            }
+        });
+
+        // Add workflow button
+        document.getElementById('btn-add-workflow')?.addEventListener('click', () => this._addWorkflow());
+    }
+
+    async loadTasks() {
+        if (this._loaded) return;
+
+        try {
+            // Fetch tasks from API
+            const res = await fetch(`${API_BASE}/api/tasks/registry`);
+            if (res.ok) {
+                const data = await res.json();
+                this.tasks = data.tasks || [];
+            }
+        } catch (err) {
+            console.warn('[TaskConfig] Failed to fetch tasks:', err);
+            this.tasks = [];
+        }
+
+        try {
+            // Fetch skills for autocomplete
+            const res = await fetch(`${API_BASE}/api/skills/registry`);
+            if (res.ok) {
+                const data = await res.json();
+                this.skills = data.skills || [];
+                this._populateSkillsDatalist();
+            }
+        } catch { /* skills autocomplete not critical */ }
+
+        this._loaded = true;
+        this._renderTaskList();
+        this._renderWorkflows();
+    }
+
+    _populateSkillsDatalist() {
+        const datalist = document.getElementById('skills-datalist');
+        if (!datalist) return;
+        datalist.innerHTML = this.skills.map(s =>
+            `<option value="${s.id}">${s.name}</option>`
+        ).join('');
+    }
+
+    // ── Task List Rendering ────────────────────────────────────
+
+    _renderTaskList() {
+        if (!this.listEl) return;
+        if (this.tasks.length === 0) {
+            this.listEl.innerHTML = '<div class="task-library__loading">No tasks registered yet.</div>';
+            return;
+        }
+
+        this.listEl.innerHTML = this.tasks.map(task => `
+            <div class="task-card ${task.isBuiltIn ? '' : 'task-card--custom'}" data-task-id="${task.id}">
+                <div class="task-card__top">
+                    <span class="task-card__name">${this._esc(task.name)}</span>
+                    <span class="task-card__badge task-card__badge--${task.category || 'general'}">${this._esc(task.category || 'general')}</span>
+                </div>
+                <div class="task-card__desc">${this._esc(task.description)}</div>
+                <div class="task-card__meta">
+                    ${task.estimatedDuration ? `<span class="task-card__chip task-card__chip--duration">⏱ ${this._esc(task.estimatedDuration)}</span>` : ''}
+                    ${task.agentTypes.map(a => `<span class="task-card__chip task-card__chip--agent">${this._esc(a)}</span>`).join('')}
+                    ${task.requiredSkills.map(s => `<span class="task-card__chip task-card__chip--skill">📦 ${this._esc(s)}</span>`).join('')}
+                    ${task.requiredTools.map(t => `<span class="task-card__chip task-card__chip--tool">🔧 ${this._esc(t)}</span>`).join('')}
+                </div>
+                ${!task.isBuiltIn ? `
+                <div class="task-card__actions">
+                    <button class="task-card__action-btn" onclick="window.__taskConfigManager._editTask('${task.id}')">✏️ Edit</button>
+                    <button class="task-card__action-btn task-card__action-btn--delete" onclick="window.__taskConfigManager._deleteTask('${task.id}')">🗑 Delete</button>
+                </div>` : ''}
+            </div>
+        `).join('');
+    }
+
+    // ── Task Form ──────────────────────────────────────────────
+
+    _showForm(task = null) {
+        this._editingTaskId = task?.id || null;
+        this._skillChips = task?.requiredSkills ? [...task.requiredSkills] : [];
+        this._toolChips = task?.requiredTools ? [...task.requiredTools] : [];
+
+        document.getElementById('task-form-name').value = task?.name || '';
+        document.getElementById('task-form-desc').value = task?.description || '';
+        document.getElementById('task-form-category').value = task?.category || 'custom';
+        document.getElementById('task-form-duration').value = task?.estimatedDuration || '';
+
+        // Agent type checkboxes
+        const checkboxes = document.querySelectorAll('#task-form-agents input[type="checkbox"]');
+        checkboxes.forEach(cb => {
+            cb.checked = task?.agentTypes ? task.agentTypes.includes(cb.value) : cb.value === 'execution';
+        });
+
+        this._renderChips();
+        this.formEl.style.display = 'block';
+    }
+
+    _hideForm() {
+        this.formEl.style.display = 'none';
+        this._editingTaskId = null;
+        this._skillChips = [];
+        this._toolChips = [];
+    }
+
+    _addChip(type, value) {
+        if (type === 'skill' && !this._skillChips.includes(value)) {
+            this._skillChips.push(value);
+        } else if (type === 'tool' && !this._toolChips.includes(value)) {
+            this._toolChips.push(value);
+        }
+        this._renderChips();
+    }
+
+    _removeChip(type, value) {
+        if (type === 'skill') {
+            this._skillChips = this._skillChips.filter(v => v !== value);
+        } else {
+            this._toolChips = this._toolChips.filter(v => v !== value);
+        }
+        this._renderChips();
+    }
+
+    _renderChips() {
+        const skillChipsEl = document.getElementById('task-skills-chips');
+        const toolChipsEl = document.getElementById('task-tools-chips');
+
+        if (skillChipsEl) {
+            skillChipsEl.innerHTML = this._skillChips.map(s =>
+                `<span class="chip-input__chip chip-input__chip--skill">${this._esc(s)}<span class="chip-input__chip-remove" onclick="window.__taskConfigManager._removeChip('skill','${s}')">✕</span></span>`
+            ).join('');
+        }
+
+        if (toolChipsEl) {
+            toolChipsEl.innerHTML = this._toolChips.map(t =>
+                `<span class="chip-input__chip chip-input__chip--tool">${this._esc(t)}<span class="chip-input__chip-remove" onclick="window.__taskConfigManager._removeChip('tool','${t}')">✕</span></span>`
+            ).join('');
+        }
+    }
+
+    async _saveTask() {
+        const name = document.getElementById('task-form-name').value.trim();
+        const description = document.getElementById('task-form-desc').value.trim();
+        const category = document.getElementById('task-form-category').value;
+        const estimatedDuration = document.getElementById('task-form-duration').value.trim() || undefined;
+
+        if (!name || !description) {
+            alert('Name and description are required.');
+            return;
+        }
+
+        const agentTypes = [];
+        document.querySelectorAll('#task-form-agents input[type="checkbox"]:checked').forEach(cb => {
+            agentTypes.push(cb.value);
+        });
+
+        const id = this._editingTaskId || name.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '');
+
+        try {
+            const res = await fetch(`${API_BASE}/api/tasks/custom`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    id,
+                    name,
+                    description,
+                    agentTypes,
+                    requiredSkills: this._skillChips,
+                    requiredTools: this._toolChips,
+                    category,
+                    estimatedDuration,
+                }),
+            });
+
+            if (res.ok) {
+                this._hideForm();
+                this._loaded = false;
+                await this.loadTasks();
+            } else {
+                const err = await res.json();
+                alert(`Failed to save task: ${err.error}`);
+            }
+        } catch (err) {
+            alert(`Network error: ${err.message}`);
+        }
+    }
+
+    async _deleteTask(taskId) {
+        if (!confirm(`Delete task "${taskId}"?`)) return;
+
+        try {
+            const res = await fetch(`${API_BASE}/api/tasks/custom/${encodeURIComponent(taskId)}`, {
+                method: 'DELETE',
+            });
+
+            if (res.ok) {
+                // Also remove from workflows
+                this.workflows.forEach(wf => {
+                    wf.taskIds = wf.taskIds.filter(t => t !== taskId);
+                });
+                this._saveWorkflows();
+                this._loaded = false;
+                await this.loadTasks();
+                this._renderWorkflows();
+            }
+        } catch (err) {
+            alert(`Failed to delete: ${err.message}`);
+        }
+    }
+
+    _editTask(taskId) {
+        const task = this.tasks.find(t => t.id === taskId);
+        if (task) this._showForm(task);
+    }
+
+    // ── Workflow Management ────────────────────────────────────
+
+    _loadWorkflows() {
+        try {
+            const stored = localStorage.getItem('baseclaw_workflows');
+            return stored ? JSON.parse(stored) : [];
+        } catch { return []; }
+    }
+
+    _saveWorkflows() {
+        localStorage.setItem('baseclaw_workflows', JSON.stringify(this.workflows));
+    }
+
+    _addWorkflow() {
+        const wf = {
+            id: `wf-${Date.now()}`,
+            name: 'New Workflow',
+            taskIds: [],
+        };
+        this.workflows.push(wf);
+        this._saveWorkflows();
+        this._renderWorkflows();
+    }
+
+    _deleteWorkflow(wfId) {
+        this.workflows = this.workflows.filter(wf => wf.id !== wfId);
+        this._saveWorkflows();
+        this._renderWorkflows();
+    }
+
+    _renameWorkflow(wfId, newName) {
+        const wf = this.workflows.find(w => w.id === wfId);
+        if (wf) {
+            wf.name = newName;
+            this._saveWorkflows();
+        }
+    }
+
+    _addTaskToWorkflow(wfId, taskId) {
+        const wf = this.workflows.find(w => w.id === wfId);
+        if (wf && !wf.taskIds.includes(taskId)) {
+            wf.taskIds.push(taskId);
+            this._saveWorkflows();
+            this._renderWorkflows();
+        }
+    }
+
+    _removeTaskFromWorkflow(wfId, taskId) {
+        const wf = this.workflows.find(w => w.id === wfId);
+        if (wf) {
+            wf.taskIds = wf.taskIds.filter(t => t !== taskId);
+            this._saveWorkflows();
+            this._renderWorkflows();
+        }
+    }
+
+    _moveTaskInWorkflow(wfId, taskId, direction) {
+        const wf = this.workflows.find(w => w.id === wfId);
+        if (!wf) return;
+        const idx = wf.taskIds.indexOf(taskId);
+        if (idx < 0) return;
+        const newIdx = idx + direction;
+        if (newIdx < 0 || newIdx >= wf.taskIds.length) return;
+        // Swap
+        [wf.taskIds[idx], wf.taskIds[newIdx]] = [wf.taskIds[newIdx], wf.taskIds[idx]];
+        this._saveWorkflows();
+        this._renderWorkflows();
+    }
+
+    _renderWorkflows() {
+        if (!this.workflowListEl) return;
+        if (this.workflows.length === 0) {
+            this.workflowListEl.innerHTML = '<div class="workflow-list__empty">No workflows yet. Create one to organize tasks.</div>';
+            return;
+        }
+
+        this.workflowListEl.innerHTML = this.workflows.map(wf => {
+            const steps = wf.taskIds.map((taskId, i) => {
+                const task = this.tasks.find(t => t.id === taskId);
+                const name = task ? task.name : taskId;
+                return `
+                    <div class="workflow-step">
+                        <span class="workflow-step__number">${i + 1}.</span>
+                        <span class="workflow-step__name">${this._esc(name)}</span>
+                        <div class="workflow-step__move">
+                            <button class="workflow-step__move-btn" onclick="window.__taskConfigManager._moveTaskInWorkflow('${wf.id}','${taskId}',-1)">↑</button>
+                            <button class="workflow-step__move-btn" onclick="window.__taskConfigManager._moveTaskInWorkflow('${wf.id}','${taskId}',1)">↓</button>
+                        </div>
+                        <span class="workflow-step__remove" onclick="window.__taskConfigManager._removeTaskFromWorkflow('${wf.id}','${taskId}')">✕</span>
+                    </div>`;
+            }).join('');
+
+            return `
+                <div class="workflow-card" data-wf-id="${wf.id}">
+                    <div class="workflow-card__header">
+                        <input class="workflow-card__name-input" value="${this._esc(wf.name)}" onchange="window.__taskConfigManager._renameWorkflow('${wf.id}', this.value)">
+                        <div class="workflow-card__actions">
+                            <button class="workflow-card__btn workflow-card__btn--delete" onclick="window.__taskConfigManager._deleteWorkflow('${wf.id}')">🗑</button>
+                        </div>
+                    </div>
+                    <div class="workflow-card__steps">${steps}</div>
+                    <button class="workflow-card__add-step" onclick="window.__taskConfigManager._showTaskPicker('${wf.id}', this)">+ Add Task</button>
+                </div>`;
+        }).join('');
+    }
+
+    _showTaskPicker(wfId, btnEl) {
+        // Remove existing picker
+        const existing = btnEl.parentElement.querySelector('.workflow-task-picker');
+        if (existing) { existing.remove(); return; }
+
+        const picker = document.createElement('div');
+        picker.className = 'workflow-task-picker';
+
+        const availableTasks = this.tasks.filter(t => {
+            const wf = this.workflows.find(w => w.id === wfId);
+            return wf && !wf.taskIds.includes(t.id);
+        });
+
+        picker.innerHTML = `
+            <input class="workflow-task-picker__input" placeholder="Search tasks…" autofocus>
+            <div class="workflow-task-picker__list">
+                ${availableTasks.map(t => `
+                    <div class="workflow-task-picker__option" data-task-id="${t.id}">${this._esc(t.name)}</div>
+                `).join('')}
+            </div>`;
+
+        btnEl.parentElement.appendChild(picker);
+
+        const input = picker.querySelector('.workflow-task-picker__input');
+        const list = picker.querySelector('.workflow-task-picker__list');
+
+        input.focus();
+
+        // Filter on type
+        input.addEventListener('input', () => {
+            const q = input.value.toLowerCase();
+            list.querySelectorAll('.workflow-task-picker__option').forEach(opt => {
+                opt.style.display = opt.textContent.toLowerCase().includes(q) ? '' : 'none';
+            });
+        });
+
+        // Select task
+        list.addEventListener('click', (e) => {
+            const opt = e.target.closest('.workflow-task-picker__option');
+            if (opt) {
+                this._addTaskToWorkflow(wfId, opt.dataset.taskId);
+                picker.remove();
+            }
+        });
+
+        // Close on outside click (delayed)
+        setTimeout(() => {
+            const close = (e) => {
+                if (!picker.contains(e.target)) { picker.remove(); document.removeEventListener('click', close); }
+            };
+            document.addEventListener('click', close);
+        }, 100);
+    }
+
+    _esc(str) {
+        const div = document.createElement('div');
+        div.textContent = str || '';
+        return div.innerHTML;
+    }
+}
+
