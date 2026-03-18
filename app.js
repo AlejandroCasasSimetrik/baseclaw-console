@@ -372,6 +372,9 @@ class ChatManager {
         this.flowViz = flowViz;
         this.isProcessing = false;
         this.pendingFiles = [];
+        this._activeThinkingContainer = null;
+        this._thinkingTimer = null;
+        this._lastSpecialist = null;
 
         this.inputEl.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
@@ -468,6 +471,14 @@ class ChatManager {
             `;
         }
 
+        if (opts.traceContainer) {
+            const bodyEl = msg.querySelector('.message__body');
+            if (bodyEl) {
+                opts.traceContainer.classList.add('thinking-steps--embedded');
+                bodyEl.prepend(opts.traceContainer);
+            }
+        }
+
         this.messagesEl.appendChild(msg);
         this.scrollToBottom();
         return msg;
@@ -488,7 +499,7 @@ class ChatManager {
         const container = document.createElement('div');
         container.className = 'thinking-steps';
         container.innerHTML = `
-            <div class="thinking-steps__header">
+            <div class="thinking-steps__header" role="button" tabindex="0" aria-expanded="true">
                 <div class="thinking-steps__spinner"></div>
                 <span class="thinking-steps__title">Thinking…</span>
                 <span class="thinking-steps__timer">0s</span>
@@ -496,6 +507,8 @@ class ChatManager {
             <div class="thinking-steps__body"></div>
         `;
         this.messagesEl.appendChild(container);
+        this._bindThinkingContainerToggle(container);
+        this._setThinkingContainerExpanded(container, true);
         this.scrollToBottom();
 
         // Track active container (instance, not ID)
@@ -549,21 +562,23 @@ class ChatManager {
             }
         }
 
-        // Build expandable output section
-        const hasOutput = outputText.length > 0;
-        const outputHtml = hasOutput
+        const detailHtml = this._buildThinkingStepDetailHtml(data, outputText);
+
+        // Build expandable detail section
+        const hasDetails = detailHtml.length > 0;
+        const outputHtml = hasDetails
             ? `<div class="thinking-step__output" style="display:none;">
-                <div class="thinking-step__output-content">${this._renderMarkdown(outputText)}</div>
+                <div class="thinking-step__output-content">${detailHtml}</div>
                </div>`
             : '';
 
         const step = document.createElement('div');
-        step.className = 'thinking-step' + (hasOutput ? ' thinking-step--expandable' : '');
+        step.className = 'thinking-step' + (hasDetails ? ' thinking-step--expandable' : '');
         step.style.borderLeftColor = agentInfo.color;
         step.innerHTML = `
             <div class="thinking-step__header">
                 <span class="thinking-step__agent" style="color: ${agentInfo.color}">${agentInfo.emoji} ${agentInfo.label}</span>
-                ${hasOutput ? '<span class="thinking-step__toggle">▸</span>' : ''}
+                ${hasDetails ? '<span class="thinking-step__toggle">▸</span>' : ''}
                 <span class="thinking-step__time">${(data.timestamp / 1000).toFixed(1)}s</span>
             </div>
             <div class="thinking-step__description">${escapeHtml(description)}</div>
@@ -573,7 +588,7 @@ class ChatManager {
         `;
 
         // Make step clickable to expand/collapse output
-        if (hasOutput) {
+        if (hasDetails) {
             const headerEl = step.querySelector('.thinking-step__header');
             const outputEl = step.querySelector('.thinking-step__output');
             const toggleEl = step.querySelector('.thinking-step__toggle');
@@ -584,17 +599,261 @@ class ChatManager {
                 outputEl.style.display = isHidden ? 'block' : 'none';
                 toggleEl.textContent = isHidden ? '▾' : '▸';
                 step.classList.toggle('thinking-step--expanded', isHidden);
-                this.scrollToBottom();
             });
         }
 
         body.appendChild(step);
+        this._setThinkingContainerExpanded(container, true);
 
         // Update header title to show current agent activity
         const title = container.querySelector('.thinking-steps__title');
         if (title) title.textContent = `${agentInfo.emoji} ${agentInfo.label}: ${description}`;
 
         this.scrollToBottom();
+    }
+
+    _bindThinkingContainerToggle(container) {
+        const header = container.querySelector('.thinking-steps__header');
+        if (!header || header.dataset.bound === 'true') return;
+
+        const toggle = (event) => {
+            if (event.type === 'keydown' && !['Enter', ' '].includes(event.key)) {
+                return;
+            }
+            event.preventDefault();
+
+            const body = container.querySelector('.thinking-steps__body');
+            if (!body || body.children.length === 0) return;
+
+            const isExpanded = container.classList.contains('thinking-steps--expanded');
+            this._setThinkingContainerExpanded(container, !isExpanded);
+        };
+
+        header.addEventListener('click', toggle);
+        header.addEventListener('keydown', toggle);
+        header.dataset.bound = 'true';
+    }
+
+    _setThinkingContainerExpanded(container, expanded) {
+        const body = container.querySelector('.thinking-steps__body');
+        const header = container.querySelector('.thinking-steps__header');
+        if (!body) return;
+
+        body.classList.toggle('thinking-steps__body--collapsed', !expanded);
+        container.classList.toggle('thinking-steps--expanded', expanded);
+        header?.setAttribute('aria-expanded', String(expanded));
+    }
+
+    _getThinkingSkillDetails(agentId, payload) {
+        if (Array.isArray(payload.activeSkillDetails) && payload.activeSkillDetails.length > 0) {
+            return payload.activeSkillDetails;
+        }
+
+        const activeSkillIds = Array.isArray(payload.activeSkills) ? payload.activeSkills : [];
+        const availableSkills = this.flowViz?.availableSkills?.[agentId] || [];
+        const availableById = new Map(availableSkills.map((skill) => [skill.id, skill]));
+
+        return activeSkillIds.map((skillId) => {
+            const skill = availableById.get(skillId);
+            return {
+                id: skillId,
+                name: skill?.name || skillId,
+                description: skill?.description || '',
+                category: skill?.category || '',
+            };
+        });
+    }
+
+    _getThinkingMCPDetails(agentId, payload) {
+        if (Array.isArray(payload.attachedMCPServerDetails) && payload.attachedMCPServerDetails.length > 0) {
+            return payload.attachedMCPServerDetails;
+        }
+
+        const explicit = Array.isArray(payload.attachedMCPServers) ? payload.attachedMCPServers : [];
+        const fallback = window.__baseclaw?.inspector?.agentContext?.[agentId]?.mcps || [];
+        const names = explicit.length > 0 ? explicit : fallback;
+
+        return names.map((server) => {
+            if (typeof server === 'string') {
+                return { id: server, name: server, description: '', transport: '' };
+            }
+            return {
+                id: server.id || server.name || 'mcp',
+                name: server.name || server.id || 'MCP Server',
+                description: server.description || '',
+                transport: server.transport || '',
+            };
+        });
+    }
+
+    _isRAGSource(source) {
+        return String(source || '').startsWith('rag');
+    }
+
+    _renderThinkingContextItem(title, meta = '', body = '', badges = []) {
+        return `
+            <div class="thinking-step__context-item">
+                <div class="thinking-step__context-item-title">
+                    <span>${escapeHtml(title)}</span>
+                    ${meta ? `<span class="thinking-step__context-item-meta">${escapeHtml(meta)}</span>` : ''}
+                </div>
+                ${badges.length > 0 ? `<div class="thinking-step__context-badges">${badges.map((badge) => `<span class="thinking-step__context-badge">${escapeHtml(badge)}</span>`).join('')}</div>` : ''}
+                ${body ? `<div class="thinking-step__context-item-text">${escapeHtml(body)}</div>` : ''}
+            </div>
+        `;
+    }
+
+    _renderThinkingContextGroup(title, count, contentHtml) {
+        if (!contentHtml) return '';
+        return `
+            <details class="thinking-step__context-group">
+                <summary class="thinking-step__context-summary">
+                    <span>${escapeHtml(title)}</span>
+                    <span class="thinking-step__context-count">${count}</span>
+                </summary>
+                <div class="thinking-step__context-body">${contentHtml}</div>
+            </details>
+        `;
+    }
+
+    _buildThinkingContextGroups(data, payload) {
+        const agentId = data.agent || data.node || payload.currentAgent || 'conversation';
+        const workingMemory = payload.workingMemory || {};
+        const ragResults = Array.isArray(workingMemory.ragResults) ? workingMemory.ragResults : [];
+
+        const skills = this._getThinkingSkillDetails(agentId, payload);
+        const mcps = this._getThinkingMCPDetails(agentId, payload);
+        const memoryItems = ragResults.filter((item) => !this._isRAGSource(item.source));
+        const ragItems = ragResults.filter((item) => this._isRAGSource(item.source));
+
+        const sections = [];
+
+        if (skills.length > 0) {
+            sections.push(this._renderThinkingContextGroup(
+                '🎯 Skills',
+                skills.length,
+                skills.map((skill) => this._renderThinkingContextItem(
+                    skill.name || skill.id || 'Skill',
+                    skill.id && skill.id !== skill.name ? skill.id : '',
+                    skill.description || '',
+                    skill.category ? [skill.category] : []
+                )).join('')
+            ));
+        }
+
+        if (mcps.length > 0) {
+            sections.push(this._renderThinkingContextGroup(
+                '🔌 MCPs',
+                mcps.length,
+                mcps.map((server) => this._renderThinkingContextItem(
+                    server.name || server.id || 'MCP Server',
+                    server.id && server.id !== server.name ? server.id : '',
+                    server.description || '',
+                    server.transport ? [server.transport] : []
+                )).join('')
+            ));
+        }
+
+        if (memoryItems.length > 0) {
+            sections.push(this._renderThinkingContextGroup(
+                '🧠 Memories',
+                memoryItems.length,
+                memoryItems.map((item) => this._renderThinkingContextItem(
+                    item.source === 'episodic' ? 'Episodic memory' : item.source || 'Memory',
+                    typeof item.score === 'number' ? `${Math.round(item.score * 100)}% match` : '',
+                    item.content || '',
+                    item.timestamp ? [new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })] : []
+                )).join('')
+            ));
+        }
+
+        if (ragItems.length > 0) {
+            sections.push(this._renderThinkingContextGroup(
+                '📄 RAG',
+                ragItems.length,
+                ragItems.map((item) => this._renderThinkingContextItem(
+                    item.source || 'RAG chunk',
+                    typeof item.score === 'number' ? `${Math.round(item.score * 100)}% match` : '',
+                    item.content || '',
+                    item.timestamp ? [new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })] : []
+                )).join('')
+            ));
+        }
+
+        return sections.join('');
+    }
+
+    _buildThinkingStepDetailHtml(data, outputText) {
+        const payload = data.payload || {};
+        const modelLabel = [data.model?.provider, data.model?.model].filter(Boolean).join(' / ');
+        const metaItems = [];
+        const detailSections = [];
+
+        if (modelLabel) metaItems.push(`<div class="thinking-step__detail-item"><strong>Model</strong><span>${escapeHtml(modelLabel)}</span></div>`);
+        if (payload.phase) metaItems.push(`<div class="thinking-step__detail-item"><strong>Phase</strong><span>${escapeHtml(payload.phase)}</span></div>`);
+        if (payload.currentAgent) metaItems.push(`<div class="thinking-step__detail-item"><strong>Current agent</strong><span>${escapeHtml(payload.currentAgent)}</span></div>`);
+        if (payload.lastSpecialistAgent) metaItems.push(`<div class="thinking-step__detail-item"><strong>Last specialist</strong><span>${escapeHtml(payload.lastSpecialistAgent)}</span></div>`);
+        if (Array.isArray(payload.activeSkills) && payload.activeSkills.length > 0) {
+            metaItems.push(`<div class="thinking-step__detail-item"><strong>Active skills</strong><span>${escapeHtml(payload.activeSkills.join(', '))}</span></div>`);
+        }
+        if (Array.isArray(payload.messages) && payload.messages.length > 0) {
+            metaItems.push(`<div class="thinking-step__detail-item"><strong>Message snapshots</strong><span>${payload.messages.length}</span></div>`);
+        }
+
+        if (metaItems.length > 0) {
+            detailSections.push(`
+                <div class="thinking-step__detail-section">
+                    <div class="thinking-step__detail-label">Trace metadata</div>
+                    <div class="thinking-step__detail-grid">${metaItems.join('')}</div>
+                </div>
+            `);
+        }
+
+        if (payload.taskContext) {
+            detailSections.push(`
+                <div class="thinking-step__detail-section">
+                    <div class="thinking-step__detail-label">Task context</div>
+                    <div class="thinking-step__detail-value">${escapeHtml(payload.taskContext)}</div>
+                </div>
+            `);
+        }
+
+        if (payload.reviewerGateState) {
+            const reviewerState = payload.reviewerGateState;
+            const reviewerBits = [
+                reviewerState.sourceAgent ? `Source: ${reviewerState.sourceAgent}` : '',
+                `Revisions: ${reviewerState.revisionCount || 0}`,
+                reviewerState.triggerType ? `Trigger: ${reviewerState.triggerType}` : '',
+            ].filter(Boolean);
+
+            detailSections.push(`
+                <div class="thinking-step__detail-section">
+                    <div class="thinking-step__detail-label">Reviewer gate</div>
+                    <div class="thinking-step__detail-value">${escapeHtml(reviewerBits.join(' · ') || 'Active')}</div>
+                </div>
+            `);
+        }
+
+        const contextGroups = this._buildThinkingContextGroups(data, payload);
+        if (contextGroups) {
+            detailSections.push(`
+                <div class="thinking-step__detail-section">
+                    <div class="thinking-step__detail-label">Loaded context</div>
+                    <div class="thinking-step__context-groups">${contextGroups}</div>
+                </div>
+            `);
+        }
+
+        if (outputText) {
+            detailSections.push(`
+                <div class="thinking-step__detail-section">
+                    <div class="thinking-step__detail-label">Agent output</div>
+                    <div class="thinking-step__detail-markdown">${this._renderMarkdown(outputText)}</div>
+                </div>
+            `);
+        }
+
+        return detailSections.join('');
     }
 
     /** Simple markdown-to-HTML for agent output (bold, headers, lists, code) */
@@ -611,9 +870,9 @@ class ChatManager {
             .replace(/\n/g, '<br>');
     }
 
-    collapseThinkingSteps(durationMs) {
+    collapseThinkingSteps(durationMs, { keepExpanded = false } = {}) {
         const container = this._activeThinkingContainer;
-        if (!container) return;
+        if (!container) return null;
 
         // Stop timer
         if (this._thinkingTimer) {
@@ -640,12 +899,12 @@ class ChatManager {
             title.textContent = `✓ Completed in ${duration} · ${stepCount} step${stepCount !== 1 ? 's' : ''}`;
         }
 
-        // Keep traces expanded and visible after completion.
-        body?.classList.remove('thinking-steps__body--collapsed');
-        container.classList.add('thinking-steps--expanded');
+        // Keep the trace in the DOM, but collapse it into a compact summary by default.
+        this._setThinkingContainerExpanded(container, keepExpanded && stepCount > 0);
 
         // Clear reference
         this._activeThinkingContainer = null;
+        return container;
     }
 
     removeTypingIndicator() {
@@ -791,8 +1050,8 @@ class ChatManager {
             // Add step to thinking UI
             this.addThinkingStep(data);
         } else if (event === 'done') {
-            // Collapse thinking steps and show final response
-            this.collapseThinkingSteps(data.durationMs);
+            // Finalize thinking steps and keep them attached to the final response.
+            const traceContainer = this.collapseThinkingSteps(data.durationMs);
             this.removeTypingIndicator();
 
             // Use tracked specialist, fall back to server's agent
@@ -805,6 +1064,7 @@ class ChatManager {
             this.addMessage('ai', data.response, {
                 agent,
                 durationMs: data.durationMs,
+                traceContainer,
             });
         } else if (event === 'error') {
             this.collapseThinkingSteps();
