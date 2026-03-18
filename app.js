@@ -88,6 +88,30 @@ function truncateText(text, max = 700) {
     if (clean.length <= max) return clean;
     return `${clean.slice(0, max).trimEnd()}…`;
 }
+
+async function refreshBranchBadge() {
+    const badgeEl = $('#status-branch-badge');
+    if (!badgeEl) return;
+
+    try {
+        const res = await fetch('/__console_meta', { cache: 'no-store' });
+        if (!res.ok) throw new Error(`Meta request failed: ${res.status}`);
+
+        const data = await res.json();
+        const branch = String(data.branch || '').trim();
+        if (!branch) {
+            badgeEl.hidden = true;
+            return;
+        }
+
+        badgeEl.textContent = `Branch: ${branch}`;
+        badgeEl.title = data.repoRoot ? `Loaded from ${data.repoRoot}` : `Loaded from ${branch}`;
+        badgeEl.hidden = false;
+    } catch {
+        badgeEl.hidden = true;
+    }
+}
+
 function extractLeadParagraph(text) {
     const paragraphs = String(text || '')
         .replace(/\r/g, '')
@@ -114,7 +138,7 @@ function extractInlineChoiceOptions(text) {
         const avgWords = parts.length
             ? parts.reduce((sum, part) => sum + part.split(/\s+/).filter(Boolean).length, 0) / parts.length
             : 0;
-        const looksInstructional = /(square footage|bedrooms?|bathrooms?|number of|details?|dimensions?|for example|e\.g\.)/i.test(raw);
+        const looksInstructional = /(number of|details?|dimensions?|for example|e\.g\.)/i.test(raw);
         const hasLongPart = parts.some((part) => part.length > 32);
 
         if (parts.length >= 2 && parts.length <= 6 && avgWords <= 4 && !looksInstructional && !hasLongPart) {
@@ -134,28 +158,6 @@ function cleanQuestionText(text) {
 function buildQuestionFallbackOptions(question) {
     const lower = String(question || '').toLowerCase();
 
-    const domainPatterns = [
-        { test: /(what|which).*(type|kind).*(home|house|property|space)/, options: ['House', 'Condo', 'Apartment', 'Townhouse'] },
-        { test: /(approximate size|how big|size|square footage|bedrooms|bathrooms|scope)/, options: ['Small / compact', 'Medium-sized', 'Large', 'Not sure yet'] },
-        { test: /(style|era|look|aesthetic|vibe|design direction)/, options: ['Modern / clean', 'Classic / timeless', 'Bold / eclectic', 'Still figuring it out'] },
-        { test: /(how long|how many years|lived there|been there)/, options: ['Less than 1 year', '1-3 years', '4-10 years', '10+ years'] },
-        { test: /(motivating|why|goal|objective|outcome|success|hoping to achieve)/, options: ['Solve a functional problem', 'Refresh the look and feel', 'Support a life or work change', 'Still exploring the goal'] },
-        { test: /(space|room|area|priority|urgent|exciting|tackle first|focus first)/, options: ['Kitchen / main common area', 'Bathroom / utility area', 'Bedroom / private area', 'I want help deciding'] },
-        { test: /(budget|investment|cost|price)/, options: ['Budget-conscious', 'Moderate investment', 'High-impact investment', 'Not sure yet'] },
-        { test: /(timeline|how soon|when|deadline)/, options: ['ASAP / next few weeks', '1-3 months', '3-6 months', 'Just exploring for now'] },
-        { test: /(audience|user|customer|who is this for)/, options: ['Just me / personal use', 'A small group', 'A broader audience', 'Still defining the audience'] },
-        { test: /(experience|familiar|comfort level|skill level)/, options: ['Beginner', 'Some experience', 'Very experienced', 'Need guidance'] },
-        { test: /(challenge|constraint|blocker|pain point)/, options: ['Budget / resources', 'Time / bandwidth', 'Complexity / layout', 'I need help identifying it'] },
-        { test: /(priority|most important|what matters most)/, options: ['Quick win', 'Biggest pain point', 'Highest long-term value', 'Not sure yet'] },
-        { test: /(team|collaborators|stakeholders)/, options: ['Just me', 'A small team', 'A larger group', 'Outside partners involved'] },
-    ];
-
-    for (const pattern of domainPatterns) {
-        if (pattern.test.test(lower)) {
-            return pattern.options;
-        }
-    }
-
     if (/^what\b|^which\b/.test(lower)) {
         return ['I know my answer', 'I have a few ideas', 'I need suggestions', 'Not sure yet'];
     }
@@ -171,20 +173,68 @@ function buildQuestionFallbackOptions(question) {
 
     return ['I have a clear answer', 'I have a few ideas', 'I need suggestions', 'Not sure yet'];
 }
+function looksLikeQuestionPrompt(text) {
+    const clean = normalizeMarkdownLine(text);
+    if (!clean) return false;
+    return clean.includes('?') || /^(what|which|who|when|where|why|how)\b/i.test(clean);
+}
+function isOptionCoherentForQuestion(_question, option) {
+    const clean = sanitizeOptionLabel(option);
+    if (!clean) return false;
+    if (looksLikeQuestionPrompt(clean)) return false;
+    const wordCount = clean.split(/\s+/).filter(Boolean).length;
+    if (wordCount > 12) return false;
+    if (clean.length > 80) return false;
+    return true;
+}
 function resolveQuestionOptions(question, inlineOptions = [], bulletOptions = []) {
-    const strongOptions = uniqueNonEmpty((bulletOptions || []).map((option) => sanitizeOptionLabel(option)))
+    const candidates = uniqueNonEmpty([
+        ...(bulletOptions || []).map((option) => sanitizeOptionLabel(option)),
+        ...(inlineOptions || []).map((option) => sanitizeOptionLabel(option)),
+    ])
+        .filter((option) => isOptionCoherentForQuestion(question, option))
         .filter(Boolean);
-    if (strongOptions.length >= 2) {
-        return strongOptions.slice(0, 5);
-    }
 
-    const normalizedInline = uniqueNonEmpty((inlineOptions || []).map((option) => sanitizeOptionLabel(option)))
-        .filter(Boolean);
-    if (normalizedInline.length >= 2) {
-        return normalizedInline.slice(0, 5);
+    if (candidates.length >= 2) {
+        return candidates.slice(0, 5);
     }
 
     return buildQuestionFallbackOptions(question);
+}
+function normalizeCanvasWidgetPayload(widget) {
+    if (!widget || widget.type !== 'ideation-question') return null;
+
+    const questions = (Array.isArray(widget.questions) ? widget.questions : [])
+        .map((item) => {
+            const question = cleanQuestionText(item?.question || '');
+            const seen = new Set();
+            const options = (Array.isArray(item?.options) ? item.options : [])
+                .map((option) => normalizeWidgetOption(option))
+                .map((option) => ({
+                    label: sanitizeOptionLabel(option.label),
+                    description: normalizeMarkdownLine(option.description || ''),
+                }))
+                .filter((option) => {
+                    const key = option.label.toLowerCase();
+                    if (!option.label || seen.has(key)) return false;
+                    if (!isOptionCoherentForQuestion(question, option.label)) return false;
+                    seen.add(key);
+                    return true;
+                });
+
+            if (!question || options.length < 2) return null;
+            return { question, options };
+        })
+        .filter(Boolean);
+
+    if (questions.length === 0) return null;
+
+    return {
+        type: 'ideation-question',
+        title: normalizeMarkdownLine(widget.title || 'Ideation'),
+        description: normalizeMarkdownLine(widget.description || ''),
+        questions,
+    };
 }
 function parseQuestionWidgetData(text) {
     const lines = String(text || '').replace(/\r/g, '').split('\n');
@@ -1449,17 +1499,17 @@ class ChatManager {
             lower.includes('escalated to human review');
     }
 
-    _maybeLaunchCanvasWidget(agent, response, traceSteps) {
+    _maybeLaunchCanvasWidget(agent, response, traceSteps, widgetPayload = null) {
         const widgetManager = window.__widgetManager;
-        if (!widgetManager) return;
+        if (!widgetManager) return { launched: false, suppressChat: false };
 
         if (agent === 'reviewer' && this._isHITLResponse(response)) {
             window.__baseclaw?.hitlPanel?.poll?.();
-            return;
+            return { launched: true, suppressChat: true, type: 'reviewer-auth' };
         }
 
         if (agent === 'ideation') {
-            const questionData = parseQuestionWidgetData(response);
+            const questionData = normalizeCanvasWidgetPayload(widgetPayload) || parseQuestionWidgetData(response);
             if (questionData) {
                 let widgetId = null;
                 widgetId = widgetManager.pushWidget('ideation-question', questionData, async (answers) => {
@@ -1469,24 +1519,29 @@ class ChatManager {
                     const followUp = buildQuestionAnswerMessage(questionData.questions, answers);
                     await this.sendProgrammatic(followUp);
                 }, { key: 'ideation-current' });
+                return { launched: true, suppressChat: true, type: 'ideation-question' };
             }
-            return;
+            return { launched: false, suppressChat: false };
         }
 
         if (agent === 'planning') {
             const planData = parsePlanWidgetData(response);
             if (planData) {
                 widgetManager.pushWidget('planning-tracker', planData);
+                return { launched: true, suppressChat: true, type: 'planning-tracker' };
             }
-            return;
+            return { launched: false, suppressChat: false };
         }
 
         if (agent === 'reviewer') {
             const walkthroughData = buildWalkthroughWidgetData(response, traceSteps);
             if (walkthroughData) {
                 widgetManager.pushWidget('reviewer-walkthrough', walkthroughData);
+                return { launched: true, suppressChat: true, type: 'reviewer-walkthrough' };
             }
         }
+
+        return { launched: false, suppressChat: false };
     }
 
     async send() {
@@ -1534,12 +1589,16 @@ class ChatManager {
             this.flowViz.highlightAgent(agent);
             this.flowViz.addRouteEntry(agent, `Responded in ${data.durationMs}ms`);
 
-            this.addMessage('ai', data.response, {
-                agent,
-                durationMs: data.durationMs,
-                traceContainer,
-            });
-            this._maybeLaunchCanvasWidget(agent, data.response, traceSteps);
+            const widgetLaunch = this._maybeLaunchCanvasWidget(agent, data.response, traceSteps, data.widget || null);
+
+            if (!widgetLaunch?.suppressChat) {
+                this.addMessage('ai', data.response, {
+                    agent,
+                    durationMs: data.durationMs,
+                    traceContainer,
+                });
+            }
+
             window.__baseclaw?.hitlPanel?.poll?.();
         } else if (event === 'error') {
             this.collapseThinkingSteps();
@@ -4230,13 +4289,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ── Panel Tab Switching removed — tasks now in SystemModal ──
 
-    // ── Task Config Manager ───────────────────────────────────
-    const taskConfigManager = new TaskConfigManager();
-    window.__taskConfigManager = taskConfigManager;
+    // ── Branch Badge ───────────────────────────────────────────
+    refreshBranchBadge();
+    setInterval(() => refreshBranchBadge(), 15_000);
 
     // Expose for debugging
     window.__nodeInspector = nodeInspector;
-    window.__baseclaw = { chat, voiceRecorder, fileAttacher, liveCall, hitlPanel, healthPoller, flowViz, nodeInspector, inspector, canvasDrawer, systemModal, widgetManager, taskConfigManager };
+    window.__baseclaw = { chat, voiceRecorder, fileAttacher, liveCall, hitlPanel, healthPoller, flowViz, nodeInspector, inspector, canvasDrawer, systemModal, widgetManager };
 });
 
 // ══════════════════════════════════════════════════════════════

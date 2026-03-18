@@ -124,11 +124,31 @@ body {
   letter-spacing: -0.02em;
 }
 
-.status-bar__brand span {
+.status-bar__brand-name {
   background: linear-gradient(135deg, var(--accent-primary), var(--agent-ideation));
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
   background-clip: text;
+}
+
+.status-bar__brand-icon,
+.status-bar__brand-suffix {
+  color: var(--text-primary);
+}
+
+.status-bar__branch-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(125, 211, 252, 0.28);
+  background: rgba(56, 189, 248, 0.12);
+  color: #bfe9ff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
 }
 
 .status-bar__indicators {
