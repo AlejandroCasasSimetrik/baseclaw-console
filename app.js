@@ -38,6 +38,404 @@ function formatTime(ms) {
     return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 }
 function now() { return new Date().toLocaleTimeString('en-US', { hour12: false }); }
+function normalizeMarkdownLine(text) {
+    return String(text || '')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .replace(/[*_`]/g, '')
+        .replace(/^\s*>\s?/, '')
+        .trim();
+}
+function stripListMarker(text) {
+    return String(text || '').replace(/^\s*(?:\d+[\.\)]|[-*•])\s+/, '').trim();
+}
+function normalizeWidgetOption(option) {
+    if (typeof option === 'string') {
+        return { label: option, description: '' };
+    }
+    if (option && typeof option === 'object') {
+        return {
+            label: String(option.label || option.value || option.title || ''),
+            description: String(option.description || ''),
+        };
+    }
+    return { label: String(option || ''), description: '' };
+}
+function getWidgetOptionLabel(option) {
+    return normalizeWidgetOption(option).label;
+}
+function sanitizeOptionLabel(text) {
+    return normalizeMarkdownLine(text)
+        .replace(/^\(?\s*(?:e\.g\.,?\s*|for example:?\s*)/i, '')
+        .replace(/\betc\b\.?/gi, '')
+        .replace(/[()]/g, '')
+        .replace(/[,:;.\s]+$/g, '')
+        .trim();
+}
+function uniqueNonEmpty(values) {
+    const seen = new Set();
+    const out = [];
+    for (const value of values || []) {
+        const clean = String(value || '').trim();
+        const key = clean.toLowerCase();
+        if (!clean || seen.has(key)) continue;
+        seen.add(key);
+        out.push(clean);
+    }
+    return out;
+}
+function truncateText(text, max = 700) {
+    const clean = String(text || '').trim();
+    if (clean.length <= max) return clean;
+    return `${clean.slice(0, max).trimEnd()}…`;
+}
+function extractLeadParagraph(text) {
+    const paragraphs = String(text || '')
+        .replace(/\r/g, '')
+        .split(/\n\s*\n/)
+        .map((part) => normalizeMarkdownLine(part))
+        .filter(Boolean);
+    return paragraphs[0] || '';
+}
+function inferWidgetStatus(text) {
+    const lower = String(text || '').toLowerCase();
+    if (/(error|failed|failure|rejected|critical|blocked)/.test(lower)) return 'error';
+    if (/(warning|risk|needs|pending|follow-up|clarify|issue)/.test(lower)) return 'warning';
+    return 'success';
+}
+function extractInlineChoiceOptions(text) {
+    const matches = [...String(text || '').matchAll(/\(([^()]+)\)/g)];
+    for (const match of matches) {
+        const raw = String(match[1] || '').replace(/[?]+$/g, '').trim();
+        if (!raw) continue;
+        const parts = raw.split(/\s*,\s*|\s*\/\s*|\s+\bor\b\s+/i)
+            .map((part) => sanitizeOptionLabel(part))
+            .filter(Boolean);
+
+        const avgWords = parts.length
+            ? parts.reduce((sum, part) => sum + part.split(/\s+/).filter(Boolean).length, 0) / parts.length
+            : 0;
+        const looksInstructional = /(square footage|bedrooms?|bathrooms?|number of|details?|dimensions?|for example|e\.g\.)/i.test(raw);
+        const hasLongPart = parts.some((part) => part.length > 32);
+
+        if (parts.length >= 2 && parts.length <= 6 && avgWords <= 4 && !looksInstructional && !hasLongPart) {
+            return uniqueNonEmpty(parts).slice(0, 5);
+        }
+    }
+    return [];
+}
+function cleanQuestionText(text) {
+    const normalized = normalizeMarkdownLine(stripListMarker(text));
+    const questionMarkIndex = normalized.indexOf('?');
+    if (questionMarkIndex !== -1) {
+        return normalized.slice(0, questionMarkIndex + 1).trim();
+    }
+    return normalized.replace(/\s*\([^)]*\)\s*$/, '').trim();
+}
+function buildQuestionFallbackOptions(question) {
+    const lower = String(question || '').toLowerCase();
+
+    const domainPatterns = [
+        { test: /(what|which).*(type|kind).*(home|house|property|space)/, options: ['House', 'Condo', 'Apartment', 'Townhouse'] },
+        { test: /(approximate size|how big|size|square footage|bedrooms|bathrooms|scope)/, options: ['Small / compact', 'Medium-sized', 'Large', 'Not sure yet'] },
+        { test: /(style|era|look|aesthetic|vibe|design direction)/, options: ['Modern / clean', 'Classic / timeless', 'Bold / eclectic', 'Still figuring it out'] },
+        { test: /(how long|how many years|lived there|been there)/, options: ['Less than 1 year', '1-3 years', '4-10 years', '10+ years'] },
+        { test: /(motivating|why|goal|objective|outcome|success|hoping to achieve)/, options: ['Solve a functional problem', 'Refresh the look and feel', 'Support a life or work change', 'Still exploring the goal'] },
+        { test: /(space|room|area|priority|urgent|exciting|tackle first|focus first)/, options: ['Kitchen / main common area', 'Bathroom / utility area', 'Bedroom / private area', 'I want help deciding'] },
+        { test: /(budget|investment|cost|price)/, options: ['Budget-conscious', 'Moderate investment', 'High-impact investment', 'Not sure yet'] },
+        { test: /(timeline|how soon|when|deadline)/, options: ['ASAP / next few weeks', '1-3 months', '3-6 months', 'Just exploring for now'] },
+        { test: /(audience|user|customer|who is this for)/, options: ['Just me / personal use', 'A small group', 'A broader audience', 'Still defining the audience'] },
+        { test: /(experience|familiar|comfort level|skill level)/, options: ['Beginner', 'Some experience', 'Very experienced', 'Need guidance'] },
+        { test: /(challenge|constraint|blocker|pain point)/, options: ['Budget / resources', 'Time / bandwidth', 'Complexity / layout', 'I need help identifying it'] },
+        { test: /(priority|most important|what matters most)/, options: ['Quick win', 'Biggest pain point', 'Highest long-term value', 'Not sure yet'] },
+        { test: /(team|collaborators|stakeholders)/, options: ['Just me', 'A small team', 'A larger group', 'Outside partners involved'] },
+    ];
+
+    for (const pattern of domainPatterns) {
+        if (pattern.test.test(lower)) {
+            return pattern.options;
+        }
+    }
+
+    if (/^what\b|^which\b/.test(lower)) {
+        return ['I know my answer', 'I have a few ideas', 'I need suggestions', 'Not sure yet'];
+    }
+    if (/^how\b/.test(lower)) {
+        return ['A little', 'Somewhat', 'A lot', 'Not sure yet'];
+    }
+    if (/^when\b/.test(lower)) {
+        return ['Right away', 'Soon', 'Later', 'Still exploring'];
+    }
+    if (/^who\b/.test(lower)) {
+        return ['Just me', 'A small group', 'A broader audience', 'Still deciding'];
+    }
+
+    return ['I have a clear answer', 'I have a few ideas', 'I need suggestions', 'Not sure yet'];
+}
+function resolveQuestionOptions(question, inlineOptions = [], bulletOptions = []) {
+    const strongOptions = uniqueNonEmpty((bulletOptions || []).map((option) => sanitizeOptionLabel(option)))
+        .filter(Boolean);
+    if (strongOptions.length >= 2) {
+        return strongOptions.slice(0, 5);
+    }
+
+    const normalizedInline = uniqueNonEmpty((inlineOptions || []).map((option) => sanitizeOptionLabel(option)))
+        .filter(Boolean);
+    if (normalizedInline.length >= 2) {
+        return normalizedInline.slice(0, 5);
+    }
+
+    return buildQuestionFallbackOptions(question);
+}
+function parseQuestionWidgetData(text) {
+    const lines = String(text || '').replace(/\r/g, '').split('\n');
+    const questions = [];
+    let current = null;
+
+    for (const rawLine of lines) {
+        const normalized = normalizeMarkdownLine(rawLine);
+        if (!normalized) {
+            current = null;
+            continue;
+        }
+        if (/^\s*#{1,6}\s/.test(rawLine)) {
+            current = null;
+            continue;
+        }
+        if (!normalized.includes('?') && /:$/.test(normalized)) {
+            current = null;
+            continue;
+        }
+
+        const numberedMatch = rawLine.match(/^\s*\d+[\.\)]\s+(.+)$/);
+        const bulletMatch = rawLine.match(/^\s*[-*•]\s+(.+)$/);
+
+        if (bulletMatch && current) {
+            const optionText = sanitizeOptionLabel(bulletMatch[1]).replace(/[?]+$/g, '');
+            if (optionText) current.bulletOptions = uniqueNonEmpty([...(current.bulletOptions || []), optionText]);
+            continue;
+        }
+
+        const candidate = normalizeMarkdownLine(numberedMatch ? numberedMatch[1] : rawLine);
+        if (!candidate.includes('?')) continue;
+
+        const question = cleanQuestionText(candidate);
+        if (!question) continue;
+
+        current = {
+            question,
+            inlineOptions: extractInlineChoiceOptions(candidate),
+            bulletOptions: [],
+        };
+        questions.push(current);
+    }
+
+    if (questions.length === 0) return null;
+
+    return {
+        questions: questions.map((question) => ({
+            question: question.question,
+            options: resolveQuestionOptions(question.question, question.inlineOptions, question.bulletOptions),
+        })),
+    };
+}
+function splitPlanStepContent(content) {
+    const clean = normalizeMarkdownLine(content).replace(/[•]+/g, '').trim();
+    if (!clean) return { title: '', description: '' };
+
+    const delimiterMatch = clean.match(/^(.{1,90}?)(?:\s*[:\-–—]\s+)(.+)$/);
+    if (delimiterMatch) {
+        return {
+            title: delimiterMatch[1].trim(),
+            description: delimiterMatch[2].trim(),
+        };
+    }
+
+    const sentenceParts = clean.split(/(?<=[.!?])\s+/).filter(Boolean);
+    if (sentenceParts.length > 1 && sentenceParts[0].length <= 90) {
+        return {
+            title: sentenceParts[0].replace(/[.!?]+$/g, '').trim(),
+            description: sentenceParts.slice(1).join(' ').trim(),
+        };
+    }
+
+    return { title: clean, description: '' };
+}
+function inferPlanMode(text, fallbackMode = '') {
+    const lower = String(text || '').toLowerCase();
+    if (/(parallel|concurrent|simultaneous|in parallel)/.test(lower)) return 'parallel';
+    if (/(sequential|then|next|after|finally|first)/.test(lower)) return 'sequential';
+    return fallbackMode || '';
+}
+function parsePlanWidgetData(text) {
+    const raw = String(text || '').replace(/\r/g, '');
+    if (!raw.trim()) return null;
+
+    const titleMatch = raw.match(/^\s*#{1,3}\s+(.+)$/m);
+    const title = normalizeMarkdownLine(titleMatch?.[1] || 'Execution plan');
+    const summary = extractLeadParagraph(raw);
+    const steps = [];
+    let currentStep = null;
+    let currentMode = '';
+    let sawPlanSignal = /\b(plan|steps|roadmap|timeline|phase|approach)\b/i.test(raw);
+
+    for (const rawLine of raw.split('\n')) {
+        const normalized = normalizeMarkdownLine(rawLine);
+        if (!normalized) continue;
+
+        const headingMatch = rawLine.match(/^\s*#{1,6}\s+(.+)$/);
+        if (headingMatch) {
+            const heading = normalizeMarkdownLine(headingMatch[1]);
+            currentMode = inferPlanMode(heading, currentMode);
+            if (/(phase|steps|roadmap|timeline|plan|approach)/i.test(heading)) {
+                sawPlanSignal = true;
+            }
+            continue;
+        }
+
+        const listMatch = rawLine.match(/^\s*(?:\d+[\.\)]|[-*•])\s+(.+)$/);
+        if (listMatch) {
+            sawPlanSignal = true;
+            const content = normalizeMarkdownLine(listMatch[1]);
+            const { title: stepTitle, description } = splitPlanStepContent(content);
+            if (!stepTitle) continue;
+            currentStep = {
+                title: stepTitle,
+                description,
+                status: 'pending',
+                mode: inferPlanMode(content, currentMode) || 'sequential',
+            };
+            steps.push(currentStep);
+            continue;
+        }
+
+        if (currentStep && !/^[-*•]/.test(rawLine.trim())) {
+            currentStep.description = [currentStep.description, normalized].filter(Boolean).join(' ').trim();
+        }
+    }
+
+    if (steps.length === 0) return null;
+    if (steps.length === 1 && !sawPlanSignal) return null;
+
+    const modes = new Set(steps.map((step) => step.mode).filter(Boolean));
+    const executionMode = modes.has('parallel') && modes.has('sequential')
+        ? 'hybrid'
+        : modes.has('parallel')
+            ? 'parallel'
+            : 'sequential';
+
+    return {
+        title,
+        summary: summary && summary !== title ? summary : '',
+        executionMode,
+        steps,
+    };
+}
+function extractMarkdownSections(text) {
+    const raw = String(text || '').replace(/\r/g, '');
+    const lines = raw.split('\n');
+    const sections = [];
+    let current = null;
+
+    for (const line of lines) {
+        const headingMatch = line.match(/^\s*#{2,6}\s+(.+)$/);
+        if (headingMatch) {
+            if (current && current.content.trim()) sections.push(current);
+            current = { title: normalizeMarkdownLine(headingMatch[1]), content: '' };
+            continue;
+        }
+
+        if (current) {
+            current.content += `${current.content ? '\n' : ''}${line}`;
+        }
+    }
+    if (current && current.content.trim()) sections.push(current);
+    if (sections.length > 0) {
+        return sections.map((section) => ({
+            title: section.title,
+            content: section.content.trim(),
+            status: inferWidgetStatus(`${section.title}\n${section.content}`),
+        }));
+    }
+
+    const listItems = lines
+        .map((line) => line.match(/^\s*(?:\d+[\.\)]|[-*•])\s+(.+)$/))
+        .filter(Boolean)
+        .map((match) => normalizeMarkdownLine(match[1]));
+
+    if (listItems.length >= 2) {
+        return listItems.map((item, index) => {
+            const { title, description } = splitPlanStepContent(item);
+            return {
+                title: title || `Step ${index + 1}`,
+                content: description || item,
+                status: inferWidgetStatus(item),
+            };
+        });
+    }
+
+    return [];
+}
+function extractLatestAgentOutput(payload) {
+    const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+    for (const msg of [...messages].reverse()) {
+        const content = String(msg?.content || '').trim();
+        if (content && !content.startsWith('[Reviewer]')) {
+            return content;
+        }
+    }
+    return '';
+}
+function buildWalkthroughWidgetData(text, traceSteps = []) {
+    let sections = extractMarkdownSections(text);
+
+    if (sections.length === 0 && Array.isArray(traceSteps) && traceSteps.length > 0) {
+        sections = traceSteps.map((step, index) => {
+            const payload = step.payload || {};
+            const parts = [];
+            if (step.description) parts.push(step.description);
+            if (payload.taskContext) parts.push(`Task context: ${payload.taskContext}`);
+
+            const contextBits = [];
+            if (step.skills > 0) contextBits.push(`${step.skills} skills`);
+            if (step.memories > 0) contextBits.push(`${step.memories} memories`);
+            if (step.ragChunks > 0) contextBits.push(`${step.ragChunks} RAG chunks`);
+            if (contextBits.length > 0) parts.push(`Loaded context: ${contextBits.join(', ')}`);
+
+            const output = extractLatestAgentOutput(payload);
+            if (output) parts.push(`Output:\n${truncateText(output, 900)}`);
+
+            return {
+                title: `${index + 1}. ${(AGENTS[step.agent] || AGENTS.conversation).label} — ${step.description || 'Processed'}`,
+                content: parts.join('\n\n'),
+                status: payload?.hitlState?.pending ? 'warning' : inferWidgetStatus(parts.join('\n')),
+            };
+        });
+    }
+
+    if (sections.length === 0 && String(text || '').trim()) {
+        sections = [{
+            title: 'Walkthrough',
+            content: String(text || '').trim(),
+            status: inferWidgetStatus(text),
+        }];
+    }
+
+    if (sections.length === 0) return null;
+
+    return {
+        summary: extractLeadParagraph(text) || 'Detailed walkthrough ready.',
+        sections,
+    };
+}
+function buildQuestionAnswerMessage(questions, answers) {
+    const lines = ['Here are my answers:'];
+    questions.forEach((question, index) => {
+        lines.push('');
+        lines.push(`${index + 1}. ${question.question}`);
+        lines.push(`Answer: ${answers[index] || ''}`);
+    });
+    return lines.join('\n');
+}
 
 // ═══════════════════════════════════════════════════════════
 // Agent Flow Visualizer
@@ -375,6 +773,7 @@ class ChatManager {
         this._activeThinkingContainer = null;
         this._thinkingTimer = null;
         this._lastSpecialist = null;
+        this._activeThinkingStepData = [];
 
         this.inputEl.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
@@ -496,6 +895,7 @@ class ChatManager {
         }
 
         // Create a unique thinking steps container for this message
+        this._activeThinkingStepData = [];
         const container = document.createElement('div');
         container.className = 'thinking-steps';
         container.innerHTML = `
@@ -563,6 +963,17 @@ class ChatManager {
         }
 
         const detailHtml = this._buildThinkingStepDetailHtml(data, outputText);
+        this._activeThinkingStepData.push({
+            agent,
+            node: data.node,
+            timestamp: data.timestamp,
+            description,
+            skills: data.skills || 0,
+            memories: data.memories || 0,
+            ragChunks: data.ragChunks || 0,
+            model: data.model || null,
+            payload,
+        });
 
         // Build expandable detail section
         const hasDetails = detailHtml.length > 0;
@@ -919,30 +1330,22 @@ class ChatManager {
         });
     }
 
-    async send() {
-        const text = this.inputEl.value.trim();
-        if (!text && this.pendingFiles.length === 0) return;
-        if (this.isProcessing) return;
+    async _submitChatTurn({ text, attachments = [], echoUser = true }) {
+        if (!text && attachments.length === 0) return false;
+        if (this.isProcessing) return false;
 
         this.isProcessing = true;
         this.sendBtn.disabled = true;
 
-        // Show user message
-        const attachments = [...this.pendingFiles];
-        this.addMessage('user', text || '(Voice/File message)', { attachments });
+        if (echoUser) {
+            this.addMessage('user', text || '(Voice/File message)', { attachments });
+        }
 
-        // Upload files first (fire-and-forget via /upload)
         for (const file of attachments) {
             this.uploadFile(file);
         }
-        this.clearFiles();
-
-        // Clear input
-        this.inputEl.value = '';
-        this.inputEl.style.height = 'auto';
 
         if (text) {
-            // Text chat — use SSE streaming for real-time agent flow
             this.addTypingIndicator();
             this.flowViz.highlightAgent('conversation');
             this.flowViz.addRouteEntry('conversation', 'Processing request');
@@ -964,10 +1367,9 @@ class ChatManager {
                     this.addMessage('system', `Error: ${err.error || res.statusText}`);
                     this.isProcessing = false;
                     this.sendBtn.disabled = false;
-                    return;
+                    return false;
                 }
 
-                // Parse SSE stream
                 const reader = res.body.getReader();
                 const decoder = new TextDecoder();
                 let buffer = '';
@@ -1005,8 +1407,6 @@ class ChatManager {
                     if (done) break;
 
                     buffer += decoder.decode(value, { stream: true });
-
-                    // Process complete SSE event blocks (terminated by a blank line).
                     const blocks = buffer.split(/\r?\n\r?\n/);
                     buffer = blocks.pop() ?? '';
                     for (const block of blocks) {
@@ -1014,12 +1414,10 @@ class ChatManager {
                     }
                 }
 
-                // Flush any final buffered event block.
                 if (buffer.trim().length > 0) {
                     processSSEBlock(buffer);
                 }
 
-                // Safety fallback: if stream ends without a done/error event, finalize trace UI.
                 if (this._activeThinkingContainer) {
                     this.collapseThinkingSteps();
                 }
@@ -1033,6 +1431,79 @@ class ChatManager {
         this.isProcessing = false;
         this.sendBtn.disabled = false;
         this.inputEl.focus();
+        return true;
+    }
+
+    async sendProgrammatic(text) {
+        return this._submitChatTurn({
+            text: String(text || '').trim(),
+            attachments: [],
+            echoUser: true,
+        });
+    }
+
+    _isHITLResponse(response) {
+        const lower = String(response || '').toLowerCase();
+        return lower.includes('human review has been requested') ||
+            lower.includes('human input required') ||
+            lower.includes('escalated to human review');
+    }
+
+    _maybeLaunchCanvasWidget(agent, response, traceSteps) {
+        const widgetManager = window.__widgetManager;
+        if (!widgetManager) return;
+
+        if (agent === 'reviewer' && this._isHITLResponse(response)) {
+            window.__baseclaw?.hitlPanel?.poll?.();
+            return;
+        }
+
+        if (agent === 'ideation') {
+            const questionData = parseQuestionWidgetData(response);
+            if (questionData) {
+                let widgetId = null;
+                widgetId = widgetManager.pushWidget('ideation-question', questionData, async (answers) => {
+                    if (widgetId) {
+                        widgetManager.removeWidget(widgetId);
+                    }
+                    const followUp = buildQuestionAnswerMessage(questionData.questions, answers);
+                    await this.sendProgrammatic(followUp);
+                }, { key: 'ideation-current' });
+            }
+            return;
+        }
+
+        if (agent === 'planning') {
+            const planData = parsePlanWidgetData(response);
+            if (planData) {
+                widgetManager.pushWidget('planning-tracker', planData);
+            }
+            return;
+        }
+
+        if (agent === 'reviewer') {
+            const walkthroughData = buildWalkthroughWidgetData(response, traceSteps);
+            if (walkthroughData) {
+                widgetManager.pushWidget('reviewer-walkthrough', walkthroughData);
+            }
+        }
+    }
+
+    async send() {
+        const text = this.inputEl.value.trim();
+        if (!text && this.pendingFiles.length === 0) return;
+        const attachments = [...this.pendingFiles];
+        const submitted = await this._submitChatTurn({
+            text,
+            attachments,
+            echoUser: true,
+        });
+
+        if (submitted) {
+            this.clearFiles();
+            this.inputEl.value = '';
+            this.inputEl.style.height = 'auto';
+        }
     }
 
     handleSSEEvent(event, data) {
@@ -1051,8 +1522,10 @@ class ChatManager {
             this.addThinkingStep(data);
         } else if (event === 'done') {
             // Finalize thinking steps and keep them attached to the final response.
+            const traceSteps = [...this._activeThinkingStepData];
             const traceContainer = this.collapseThinkingSteps(data.durationMs);
             this.removeTypingIndicator();
+            this._activeThinkingStepData = [];
 
             // Use tracked specialist, fall back to server's agent
             const agent = this._lastSpecialist || data.agent || 'conversation';
@@ -1066,10 +1539,13 @@ class ChatManager {
                 durationMs: data.durationMs,
                 traceContainer,
             });
+            this._maybeLaunchCanvasWidget(agent, data.response, traceSteps);
+            window.__baseclaw?.hitlPanel?.poll?.();
         } else if (event === 'error') {
             this.collapseThinkingSteps();
             this.removeTypingIndicator();
             this._lastSpecialist = null;
+            this._activeThinkingStepData = [];
             this.addMessage('system', `Error: ${data.error}`);
         }
     }
@@ -1562,6 +2038,8 @@ class HITLPanel {
         this.respondBtn = $('#btn-hitl-respond');
         this.topDot = $('#status-dot-hitl');
         this.topLabel = $('#status-label-hitl');
+        this.lastStatus = null;
+        this._activeWidgetRequestId = null;
 
         this.respondBtn.addEventListener('click', () => this.respond());
 
@@ -1583,6 +2061,7 @@ class HITLPanel {
     }
 
     update(data) {
+        this.lastStatus = data;
         if (data.pending) {
             this.card.classList.add('hitl-status-card--pending');
             this.cardTitle.textContent = '⚠️ HITL Request Pending';
@@ -1605,6 +2084,60 @@ class HITLPanel {
             this.topDot.className = 'status-dot status-dot--ok';
             this.topLabel.textContent = `HITL: ${data.state || 'idle'}`;
         }
+
+        this.syncCanvasWidget(data);
+    }
+
+    syncCanvasWidget(data) {
+        const widgetManager = window.__widgetManager;
+        if (!widgetManager) return;
+
+        if (!data?.pending) {
+            widgetManager.removeWidgetByKey('hitl-current');
+            this._activeWidgetRequestId = null;
+            return;
+        }
+
+        const requestId = data.request?.id || 'pending-hitl';
+        const existingWidget = widgetManager.getWidgetByKey('hitl-current');
+        if (existingWidget && this._activeWidgetRequestId === requestId) {
+            return;
+        }
+
+        const options = Array.isArray(data.request?.options) ? data.request.options : [];
+        const widgetData = options.length > 0
+            ? {
+                requestId,
+                question: data.request?.reason || 'Human input required',
+                options,
+            }
+            : {
+                requestId,
+                reason: data.request?.reason || data.formatted || 'Human input required',
+            };
+
+        widgetManager.pushWidget('reviewer-auth', widgetData, async (result) => {
+            const isArrayResult = Array.isArray(result);
+            const selectedOption = isArrayResult ? String(result[0] || '') : result?.action;
+            const userInput = isArrayResult
+                ? String(result[0] || '')
+                : result?.feedback
+                    ? String(result.feedback)
+                    : selectedOption === 'approve'
+                        ? 'Approved'
+                        : selectedOption === 'reject'
+                            ? 'Rejected'
+                            : '';
+
+            if (!userInput) return;
+
+            await this._submitResponse({
+                userInput,
+                selectedOption,
+            });
+        }, { key: 'hitl-current' });
+
+        this._activeWidgetRequestId = requestId;
     }
 
     async respond() {
@@ -1612,15 +2145,19 @@ class HITLPanel {
         if (!text) return;
 
         try {
-            const res = await fetch(`${API_BASE}/hitl/respond`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ userInput: text }),
-            });
-            const data = await res.json();
+            await this._submitResponse({ userInput: text });
             this.input.value = '';
             this.poll();
         } catch { }
+    }
+
+    async _submitResponse(payload) {
+        const res = await fetch(`${API_BASE}/hitl/respond`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        return res.json();
     }
 }
 
@@ -2956,8 +3493,13 @@ class WidgetManager {
     }
 
     /** Push a new widget into the panel and auto-open it */
-    pushWidget(type, data, onComplete) {
+    pushWidget(type, data, onComplete, options = {}) {
         this._hideEmptyState();
+        const key = options.key || null;
+
+        if (key) {
+            this.removeWidgetByKey(key);
+        }
 
         const id = `widget-${++this._widgetCounter}`;
         let html = '';
@@ -2985,7 +3527,7 @@ class WidgetManager {
         const widgetEl = wrapper.firstElementChild;
         this.contentEl.prepend(widgetEl);
 
-        const widget = { id, type, data, el: widgetEl, onComplete };
+        const widget = { id, key, type, data, el: widgetEl, onComplete };
         this.widgets.push(widget);
 
         // Wire up interactivity
@@ -2995,9 +3537,13 @@ class WidgetManager {
         this._updatePanelHeader(type);
 
         // Auto-open the panel
-        if (window.openCanvasPanel) window.openCanvasPanel();
+        if (options.autoOpen !== false && window.openCanvasPanel) window.openCanvasPanel();
 
         return id;
+    }
+
+    getWidgetByKey(key) {
+        return this.widgets.find((widget) => widget.key === key) || null;
     }
 
     removeWidget(id) {
@@ -3007,6 +3553,11 @@ class WidgetManager {
         widget.el.remove();
         this.widgets.splice(idx, 1);
         if (this.widgets.length === 0) this._showEmptyState();
+    }
+
+    removeWidgetByKey(key) {
+        const widget = this.getWidgetByKey(key);
+        if (widget) this.removeWidget(widget.id);
     }
 
     clearWidgets() {
@@ -3050,16 +3601,24 @@ class WidgetManager {
     // ── Ideation Widget: Multi-choice questions one by one ──
 
     _renderIdeationWidget(id, data) {
-        const { questions } = data; // [{question, options}]
+        const questions = Array.isArray(data.questions)
+            ? data.questions
+            : [{ question: data.question || data.reason || 'Question', options: data.options || [] }];
         const q = questions[0];
         const progressText = questions.length > 1 ? `Question 1 of ${questions.length}` : '';
 
-        const optionsHtml = q.options.map((opt, i) =>
-            `<div class="widget-option" data-index="${i}">
+        const optionsHtml = (q.options || []).map((opt, i) => {
+            const normalizedOpt = normalizeWidgetOption(opt);
+            return `
+            <div class="widget-option" data-index="${i}">
                 <div class="widget-option__radio"></div>
-                <span class="widget-option__label">${escapeHtml(opt)}</span>
-            </div>`
-        ).join('');
+                <div class="widget-option__text">
+                    <span class="widget-option__label">${escapeHtml(normalizedOpt.label)}</span>
+                    ${normalizedOpt.description ? `<span class="widget-option__meta">${escapeHtml(normalizedOpt.description)}</span>` : ''}
+                </div>
+            </div>
+            `;
+        }).join('');
 
         return `
             <div class="panel-widget panel-widget--ideation" id="${id}" data-current-q="0" data-total-q="${questions.length}">
@@ -3092,8 +3651,13 @@ class WidgetManager {
 
     _wireIdeationWidget(widget) {
         const el = widget.el;
-        const allQuestions = widget.data.questions;
-        const answers = [];
+        const allQuestions = Array.isArray(widget.data.questions)
+            ? widget.data.questions
+            : [{ question: widget.data.question || widget.data.reason || 'Question', options: widget.data.options || [] }];
+        if (!Array.isArray(widget.answers) || widget.answers.length !== allQuestions.length) {
+            widget.answers = new Array(allQuestions.length).fill('');
+        }
+        const answers = widget.answers;
 
         const wireCurrentQuestion = () => {
             const options = el.querySelectorAll('.widget-option');
@@ -3126,20 +3690,20 @@ class WidgetManager {
                 }
             });
 
-            submitBtn.addEventListener('click', () => {
+            submitBtn.addEventListener('click', async () => {
                 if (!submitBtn.classList.contains('widget-submit__btn--enabled')) return;
 
+                const currentQ = parseInt(el.dataset.currentQ || '0', 10);
                 let answer;
                 if (selected === '__write') {
                     answer = writeTextarea?.value.trim() || '';
                     if (!answer) return;
                 } else {
-                    const currentQ = parseInt(el.dataset.currentQ);
-                    answer = allQuestions[currentQ].options[parseInt(selected)];
+                    answer = getWidgetOptionLabel(allQuestions[currentQ].options[parseInt(selected)]);
                 }
 
-                answers.push(answer);
-                const nextQ = parseInt(el.dataset.currentQ) + 1;
+                answers[currentQ] = answer;
+                const nextQ = currentQ + 1;
 
                 if (nextQ < allQuestions.length) {
                     // Advance to next question
@@ -3148,7 +3712,9 @@ class WidgetManager {
                 } else {
                     // All done
                     el.classList.add('panel-widget--completed');
-                    if (widget.onComplete) widget.onComplete(answers);
+                    if (widget.onComplete) {
+                        await widget.onComplete([...answers]);
+                    }
                 }
             });
         };
@@ -3161,12 +3727,18 @@ class WidgetManager {
         const body = el.querySelector('.panel-widget__body');
         const progress = questions.length > 1 ? `Question ${idx + 1} of ${questions.length}` : '';
 
-        const optionsHtml = q.options.map((opt, i) =>
-            `<div class="widget-option" data-index="${i}">
+        const optionsHtml = (q.options || []).map((opt, i) => {
+            const normalizedOpt = normalizeWidgetOption(opt);
+            return `
+            <div class="widget-option" data-index="${i}">
                 <div class="widget-option__radio"></div>
-                <span class="widget-option__label">${escapeHtml(opt)}</span>
-            </div>`
-        ).join('');
+                <div class="widget-option__text">
+                    <span class="widget-option__label">${escapeHtml(normalizedOpt.label)}</span>
+                    ${normalizedOpt.description ? `<span class="widget-option__meta">${escapeHtml(normalizedOpt.description)}</span>` : ''}
+                </div>
+            </div>
+            `;
+        }).join('');
 
         body.innerHTML = `
             ${progress ? `<div class="widget-question__progress">${progress}</div>` : ''}
@@ -3193,7 +3765,12 @@ class WidgetManager {
     // ── Planning Widget ──
 
     _renderPlanningWidget(id, data) {
-        const { title, steps } = data; // [{title, description, status: 'pending'|'active'|'done'}]
+        const { title, steps, summary, executionMode } = data; // [{title, description, status: 'pending'|'active'|'done'}]
+        const planMeta = executionMode
+            ? `<div class="widget-plan__meta">
+                <span class="widget-plan__badge widget-plan__badge--${executionMode}">${escapeHtml(executionMode)}</span>
+               </div>`
+            : '';
 
         const stepsHtml = steps.map((step, i) => {
             const statusClass = `widget-plan__step--${step.status || 'pending'}`;
@@ -3206,7 +3783,10 @@ class WidgetManager {
                 <div class="widget-plan__step ${statusClass}">
                     <div class="widget-plan__step-dot">${dotContent}</div>
                     <div class="widget-plan__step-info">
-                        <div class="widget-plan__step-title">${escapeHtml(step.title)}</div>
+                        <div class="widget-plan__step-head">
+                            <div class="widget-plan__step-title">${escapeHtml(step.title)}</div>
+                            ${step.mode ? `<span class="widget-plan__step-mode widget-plan__step-mode--${escapeHtml(step.mode)}">${escapeHtml(step.mode)}</span>` : ''}
+                        </div>
                         ${step.description ? `<div class="widget-plan__step-desc">${escapeHtml(step.description)}</div>` : ''}
                     </div>
                 </div>
@@ -3224,6 +3804,8 @@ class WidgetManager {
                 </div>
                 <div class="panel-widget__body">
                     <div class="widget-plan__title">${escapeHtml(title)}</div>
+                    ${planMeta}
+                    ${summary ? `<div class="widget-plan__summary">${escapeHtml(summary)}</div>` : ''}
                     <div class="widget-plan__steps">${stepsHtml}</div>
                 </div>
             </div>
@@ -3252,12 +3834,18 @@ class WidgetManager {
 
         // If there are options, render as multi-choice (like ideation)
         if (options && options.length > 0) {
-            const optionsHtml = options.map((opt, i) =>
-                `<div class="widget-option" data-index="${i}">
+            const optionsHtml = options.map((opt, i) => {
+                const normalizedOpt = normalizeWidgetOption(opt);
+                return `
+                <div class="widget-option" data-index="${i}">
                     <div class="widget-option__radio"></div>
-                    <span class="widget-option__label">${escapeHtml(opt)}</span>
-                </div>`
-            ).join('');
+                    <div class="widget-option__text">
+                        <span class="widget-option__label">${escapeHtml(normalizedOpt.label)}</span>
+                        ${normalizedOpt.description ? `<span class="widget-option__meta">${escapeHtml(normalizedOpt.description)}</span>` : ''}
+                    </div>
+                </div>
+                `;
+            }).join('');
 
             return `
                 <div class="panel-widget panel-widget--reviewer" id="${id}" data-subtype="question">
@@ -3370,7 +3958,7 @@ class WidgetManager {
                         <span class="widget-walkthrough__section-toggle">▶</span>
                     </div>
                 </div>
-                <div class="widget-walkthrough__section-body">${sec.content}</div>
+                <div class="widget-walkthrough__section-body">${formatMarkdown(sec.content)}</div>
             </div>
         `).join('');
 
@@ -3621,6 +4209,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // ── Widget Manager ───────────────────────────────────────
     const widgetManager = new WidgetManager();
     window.__widgetManager = widgetManager;
+    hitlPanel.poll();
     window.demoIdeationWidget = demoIdeationWidget;
     window.demoPlanningWidget = demoPlanningWidget;
     window.demoReviewerAuthWidget = demoReviewerAuthWidget;
