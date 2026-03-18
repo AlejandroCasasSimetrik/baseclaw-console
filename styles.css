@@ -4454,10 +4454,10 @@ body {
 }
 
 .sys-modal {
-  width: 720px;
-  max-width: 92vw;
-  height: 520px;
-  max-height: 85vh;
+  width: 900px;
+  max-width: 94vw;
+  height: 680px;
+  max-height: 90vh;
   background: var(--surface-primary, #1a2332);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 12px;
@@ -5444,3 +5444,661 @@ body {
 .panel-empty__text {
   font-size: 12px;
 }
+
+/* ══════════════════════════════════════════════════════════════
+   PANEL TABS & TASK CONFIGURATION CANVAS
+   ══════════════════════════════════════════════════════════════ */
+
+/* ── Panel Tabs ───────────────────────────────────────────── */
+.panel-tabs {
+  display: flex;
+  gap: 2px;
+}
+
+.panel-tab {
+  padding: 6px 16px;
+  border: none;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  border-bottom: 2px solid transparent;
+}
+
+.panel-tab:hover {
+  color: var(--text-primary);
+  background: rgba(255,255,255,0.03);
+}
+
+.panel-tab--active {
+  color: var(--text-primary);
+  border-bottom-color: var(--accent);
+  background: rgba(255,255,255,0.05);
+}
+
+/* ── Tab Content Switching ────────────────────────────────── */
+.panel-tab-content {
+  display: none;
+}
+
+.panel-tab-content--active {
+  display: flex;
+  flex-direction: column;
+}
+
+/* ── Task Config Container ────────────────────────────────── */
+.task-config {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 16px;
+  overflow-y: auto;
+  height: 100%;
+}
+
+/* ── Task Library ─────────────────────────────────────────── */
+.task-library__header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.task-library__title,
+.workflow-section__title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin: 0;
+}
+
+.task-library__add-btn,
+.workflow-section__add-btn {
+  padding: 5px 12px;
+  border: 1px dashed rgba(255,255,255,0.2);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.task-library__add-btn:hover,
+.workflow-section__add-btn:hover {
+  background: rgba(var(--accent-rgb, 59,130,246), 0.1);
+  border-color: var(--accent);
+}
+
+.task-library__loading {
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 20px;
+}
+
+/* ── Task Cards ───────────────────────────────────────────── */
+.task-library__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.task-card {
+  background: rgba(255,255,255,0.03);
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 8px;
+  padding: 10px 12px;
+  transition: all 0.2s ease;
+  cursor: default;
+}
+
+.task-card:hover {
+  border-color: rgba(255,255,255,0.15);
+  background: rgba(255,255,255,0.05);
+}
+
+.task-card--custom {
+  border-left: 3px solid var(--accent);
+}
+
+.task-card__top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.task-card__name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  flex: 1;
+}
+
+.task-card__badge {
+  font-size: 9px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(255,255,255,0.08);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.task-card__badge--analysis { color: #a855f7; background: rgba(168,85,247,0.12); }
+.task-card__badge--development { color: #f59e0b; background: rgba(245,158,11,0.12); }
+.task-card__badge--creative { color: #ec4899; background: rgba(236,72,153,0.12); }
+.task-card__badge--review { color: #ef4444; background: rgba(239,68,68,0.12); }
+.task-card__badge--operations { color: #10b981; background: rgba(16,185,129,0.12); }
+.task-card__badge--integration { color: #06b6d4; background: rgba(6,182,212,0.12); }
+.task-card__badge--custom { color: var(--accent); background: rgba(var(--accent-rgb, 59,130,246),0.12); }
+.task-card__badge--planning { color: #10b981; background: rgba(16,185,129,0.12); }
+.task-card__badge--security { color: #ef4444; background: rgba(239,68,68,0.12); }
+.task-card__badge--general { color: var(--text-muted); background: rgba(255,255,255,0.06); }
+
+.task-card__desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 4px;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.task-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.task-card__chip {
+  font-size: 9px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: rgba(255,255,255,0.06);
+  color: var(--text-muted);
+}
+
+.task-card__chip--skill { color: #a855f7; background: rgba(168,85,247,0.1); }
+.task-card__chip--tool { color: #f59e0b; background: rgba(245,158,11,0.1); }
+.task-card__chip--agent { color: #3b82f6; background: rgba(59,130,246,0.1); }
+.task-card__chip--duration { color: #10b981; background: rgba(16,185,129,0.1); }
+
+.task-card__actions {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.task-card:hover .task-card__actions {
+  opacity: 1;
+}
+
+.task-card__action-btn {
+  padding: 3px 8px;
+  font-size: 10px;
+  border: none;
+  border-radius: 4px;
+  background: rgba(255,255,255,0.08);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.task-card__action-btn:hover {
+  background: rgba(255,255,255,0.15);
+  color: var(--text-primary);
+}
+
+.task-card__action-btn--delete:hover {
+  background: rgba(239,68,68,0.2);
+  color: #ef4444;
+}
+
+/* ── Task Form ────────────────────────────────────────────── */
+.task-form {
+  background: rgba(255,255,255,0.03);
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 10px;
+  padding: 14px;
+  margin-bottom: 12px;
+  animation: slideDown 0.2s ease;
+}
+
+@keyframes slideDown {
+  from { opacity: 0; transform: translateY(-8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+.task-form__field {
+  margin-bottom: 10px;
+}
+
+.task-form__field label {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.task-form__hint {
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  opacity: 0.7;
+}
+
+.task-form__field input[type="text"],
+.task-form__field textarea,
+.task-form__field select {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 6px;
+  background: rgba(0,0,0,0.3);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 0.2s;
+  box-sizing: border-box;
+}
+
+.task-form__field input:focus,
+.task-form__field textarea:focus,
+.task-form__field select:focus {
+  border-color: var(--accent);
+}
+
+.task-form__row {
+  display: flex;
+  gap: 10px;
+}
+
+.task-form__field--half {
+  flex: 1;
+}
+
+.task-form__checkboxes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.task-form__checkbox {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.task-form__checkbox input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+}
+
+/* ── Chip Input ───────────────────────────────────────────── */
+.chip-input {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 5px 8px;
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 6px;
+  background: rgba(0,0,0,0.3);
+  min-height: 32px;
+  align-items: center;
+  transition: border-color 0.2s;
+}
+
+.chip-input:focus-within {
+  border-color: var(--accent);
+}
+
+.chip-input__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.chip-input__chip {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  animation: chipIn 0.15s ease;
+}
+
+@keyframes chipIn {
+  from { opacity: 0; transform: scale(0.8); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+.chip-input__chip--skill {
+  background: rgba(168,85,247,0.15);
+  color: #a855f7;
+}
+
+.chip-input__chip--tool {
+  background: rgba(245,158,11,0.15);
+  color: #f59e0b;
+}
+
+.chip-input__chip-remove {
+  cursor: pointer;
+  opacity: 0.6;
+  font-size: 9px;
+  line-height: 1;
+}
+
+.chip-input__chip-remove:hover {
+  opacity: 1;
+}
+
+.chip-input__input {
+  flex: 1;
+  min-width: 80px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11px;
+  padding: 2px 0;
+  outline: none;
+}
+
+.chip-input__select {
+  flex: 1;
+  min-width: 120px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11px;
+  padding: 4px 0;
+  outline: none;
+  cursor: pointer;
+}
+
+.chip-input__select option {
+  background: var(--surface-primary, #1a2332);
+  color: var(--text-primary);
+  padding: 4px 8px;
+}
+
+.chip-input__select option:disabled {
+  color: var(--text-muted);
+  opacity: 0.4;
+}
+
+/* ── Task Form Actions ────────────────────────────────────── */
+.task-form__actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.task-form__btn {
+  padding: 6px 16px;
+  border: none;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.task-form__btn--save {
+  background: var(--accent);
+  color: white;
+}
+
+.task-form__btn--save:hover {
+  filter: brightness(1.1);
+}
+
+.task-form__btn--cancel {
+  background: rgba(255,255,255,0.08);
+  color: var(--text-secondary);
+}
+
+.task-form__btn--cancel:hover {
+  background: rgba(255,255,255,0.14);
+}
+
+/* ── Workflow Section ─────────────────────────────────────── */
+.workflow-section {
+  border-top: 1px solid rgba(255,255,255,0.06);
+  padding-top: 16px;
+}
+
+.workflow-section__header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.workflow-list__empty {
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 16px;
+  border: 1px dashed rgba(255,255,255,0.1);
+  border-radius: 8px;
+}
+
+/* ── Workflow Card ────────────────────────────────────────── */
+.workflow-card {
+  background: rgba(255,255,255,0.03);
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+}
+
+.workflow-card__header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.workflow-card__name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.workflow-card__name-input {
+  background: transparent;
+  border: 1px solid rgba(255,255,255,0.15);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 6px;
+  outline: none;
+  width: 160px;
+}
+
+.workflow-card__name-input:focus {
+  border-color: var(--accent);
+}
+
+.workflow-card__actions {
+  display: flex;
+  gap: 4px;
+}
+
+.workflow-card__btn {
+  padding: 3px 8px;
+  font-size: 10px;
+  border: none;
+  border-radius: 4px;
+  background: rgba(255,255,255,0.08);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.workflow-card__btn:hover {
+  background: rgba(255,255,255,0.15);
+  color: var(--text-primary);
+}
+
+.workflow-card__btn--delete:hover {
+  background: rgba(239,68,68,0.2);
+  color: #ef4444;
+}
+
+.workflow-card__steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.workflow-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  background: rgba(255,255,255,0.03);
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.workflow-step__number {
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--text-muted);
+  min-width: 16px;
+}
+
+.workflow-step__name {
+  flex: 1;
+}
+
+.workflow-step__move {
+  display: flex;
+  gap: 2px;
+}
+
+.workflow-step__move-btn {
+  padding: 1px 4px;
+  font-size: 9px;
+  border: none;
+  border-radius: 3px;
+  background: rgba(255,255,255,0.06);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.workflow-step__move-btn:hover {
+  background: rgba(255,255,255,0.12);
+  color: var(--text-primary);
+}
+
+.workflow-step__remove {
+  font-size: 9px;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.workflow-step:hover .workflow-step__remove {
+  opacity: 1;
+}
+
+.workflow-step__remove:hover {
+  color: #ef4444;
+}
+
+.workflow-card__add-step {
+  padding: 4px 8px;
+  margin-top: 4px;
+  border: 1px dashed rgba(255,255,255,0.12);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 10px;
+  cursor: pointer;
+  width: 100%;
+  transition: all 0.15s;
+}
+
+.workflow-card__add-step:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* Workflow task picker dropdown */
+.workflow-task-picker {
+  position: relative;
+  margin-top: 4px;
+}
+
+.workflow-task-picker__input {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid rgba(255,255,255,0.15);
+  border-radius: 4px;
+  background: rgba(0,0,0,0.3);
+  color: var(--text-primary);
+  font-size: 11px;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.workflow-task-picker__input:focus {
+  border-color: var(--accent);
+}
+
+.workflow-task-picker__list {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  max-height: 120px;
+  overflow-y: auto;
+  background: var(--bg-secondary, #1a1a2e);
+  border: 1px solid rgba(255,255,255,0.15);
+  border-top: none;
+  border-radius: 0 0 4px 4px;
+  z-index: 10;
+}
+
+.workflow-task-picker__option {
+  padding: 5px 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.1s;
+}
+
+.workflow-task-picker__option:hover {
+  background: rgba(255,255,255,0.08);
+  color: var(--text-primary);
+}
+
