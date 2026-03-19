@@ -934,6 +934,9 @@ class ChatManager {
 
         const msg = document.createElement('div');
         msg.className = `message message--${type}`;
+        if (opts.traceContainer) {
+            msg.classList.add('message--with-trace');
+        }
 
         let avatarContent = '';
         if (type === 'user') {
@@ -998,6 +1001,7 @@ class ChatManager {
         if (opts.traceContainer) {
             const bodyEl = msg.querySelector('.message__body');
             if (bodyEl) {
+                bodyEl.classList.add('message__body--with-trace');
                 opts.traceContainer.classList.add('thinking-steps--embedded');
                 bodyEl.prepend(opts.traceContainer);
             }
@@ -1519,6 +1523,7 @@ class ChatManager {
         const count = this._queuedTurns.length;
         if (count === 0) {
             this.queueBannerEl.hidden = true;
+            this.queueCountEl.textContent = '0 queued messages';
             this.queuePreviewEl.textContent = '';
             return;
         }
@@ -1830,7 +1835,7 @@ class ChatManager {
         if (agent === 'planning') {
             const planData = parsePlanWidgetData(response);
             if (planData) {
-                widgetManager.pushWidget('planning-tracker', planData);
+                widgetManager.pushWidget('planning-tracker', planData, null, { key: 'planning-current' });
                 return {
                     launched: true,
                     suppressChat: true,
@@ -4436,14 +4441,14 @@ class WidgetManager {
                 commentSend.disabled = true;
                 commentSend.textContent = '⏳';
 
+                // Clear the current draft plan immediately so feedback leads to a
+                // fresh replanning cycle instead of leaving stale steps on screen.
+                this.removeWidgetByKey(widget.key || 'planning-current');
+
                 const chat = window.__baseclaw?.chat;
                 if (chat) {
                     await chat.sendProgrammatic(`[Plan Feedback] The user has comments on the plan: ${text}`);
                 }
-
-                commentInput.value = '';
-                commentSend.disabled = false;
-                commentSend.textContent = 'Send';
             };
 
             commentSend.addEventListener('click', sendComment);

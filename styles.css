@@ -292,6 +292,11 @@ body {
   animation: message-in 0.3s ease-out;
 }
 
+.message--with-trace {
+  max-width: 100%;
+  width: 100%;
+}
+
 @keyframes message-in {
   from {
     opacity: 0;
@@ -343,6 +348,20 @@ body {
   display: flex;
   flex-direction: column;
   gap: var(--gap-xs);
+}
+
+.message__body--with-trace {
+  flex: 1;
+  min-width: 0;
+}
+
+.message__body--with-trace > .message__content,
+.message__body--with-trace > .message__meta,
+.message__body--with-trace > .message__attachment,
+.message__body--with-trace > .message__audio-player {
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
 }
 
 .message__content {
@@ -589,6 +608,10 @@ body {
   border-radius: var(--radius-md);
   border: 1px solid rgba(245, 158, 11, 0.24);
   background: rgba(245, 158, 11, 0.08);
+}
+
+.chat-queue-banner[hidden] {
+  display: none;
 }
 
 .chat-queue-banner__copy {
@@ -2109,13 +2132,18 @@ body {
 
 /* ── Thinking Steps UI ────────────────────────────────────── */
 .thinking-steps {
-  margin: var(--gap-sm) var(--gap-lg) var(--gap-sm) 38px;
+  margin: var(--gap-sm) 0 var(--gap-sm) 38px;
   border-radius: var(--radius-md);
   background: rgba(255, 255, 255, 0.02);
   border: 1px solid var(--glass-border);
   overflow: hidden;
   animation: thinking-fade-in 0.3s ease-out;
   flex-shrink: 0;
+  align-self: stretch;
+  width: auto;
+  max-width: none;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .thinking-steps--done {
@@ -2131,6 +2159,7 @@ body {
 .thinking-steps--embedded {
   margin: 0 0 var(--gap-sm) 0;
   background: rgba(255, 255, 255, 0.025);
+  width: 100%;
 }
 
 @keyframes thinking-fade-in {
