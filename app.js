@@ -3957,6 +3957,9 @@ class WidgetManager {
     _wirePlanningWidget(widget) {
         const el = widget.el;
 
+        // Enrich with registry data (async, updates DOM after fetch)
+        this._enrichPlanWithRegistry(widget);
+
         // Accept button
         const acceptBtn = el.querySelector('.widget-plan__accept-btn');
         if (acceptBtn) {
@@ -4006,6 +4009,87 @@ class WidgetManager {
                     sendComment();
                 }
             });
+        }
+    }
+
+    /** Fetch the task registry and enrich plan steps with registered task data */
+    async _enrichPlanWithRegistry(widget) {
+        try {
+            const res = await fetch(`${API_BASE}/api/tasks/registry`);
+            if (!res.ok) return;
+            const { tasks } = await res.json();
+            if (!Array.isArray(tasks) || tasks.length === 0) return;
+
+            // Build lookup maps: by id and by normalized name
+            const byId = new Map();
+            const byName = new Map();
+            for (const t of tasks) {
+                byId.set(t.id, t);
+                byName.set(t.name.toLowerCase().trim(), t);
+            }
+
+            // For each task card, try to match to a registered task
+            const cards = widget.el.querySelectorAll('.widget-plan__task-card');
+            const steps = widget.data?.steps || [];
+
+            cards.forEach((card, i) => {
+                const step = steps[i];
+                if (!step) return;
+
+                // Try to match by taskId first, then by name
+                let registeredTask = null;
+                if (step.taskId) registeredTask = byId.get(step.taskId);
+                if (!registeredTask && step.taskName) {
+                    registeredTask = byName.get(step.taskName.toLowerCase().trim());
+                }
+                // Fuzzy: try partial matching
+                if (!registeredTask) {
+                    const stepName = (step.taskName || step.title || '').toLowerCase();
+                    for (const [name, t] of byName) {
+                        if (stepName.includes(name) || name.includes(stepName)) {
+                            registeredTask = t;
+                            break;
+                        }
+                    }
+                }
+
+                const chipsEl = card.querySelector('.widget-plan__task-chips');
+
+                if (registeredTask) {
+                    // Replace chips with registered task's skills/tools
+                    const skillsHtml = (registeredTask.requiredSkills || []).map(s =>
+                        `<span class="widget-plan__skill-chip">${escapeHtml(s)}</span>`
+                    ).join('');
+                    const toolsHtml = (registeredTask.requiredTools || []).map(t =>
+                        `<span class="widget-plan__tool-chip">${escapeHtml(t)}</span>`
+                    ).join('');
+
+                    if (chipsEl) {
+                        chipsEl.innerHTML = skillsHtml + toolsHtml;
+                    } else if (skillsHtml || toolsHtml) {
+                        const newChips = document.createElement('div');
+                        newChips.className = 'widget-plan__task-chips';
+                        newChips.innerHTML = skillsHtml + toolsHtml;
+                        card.querySelector('.widget-plan__task-body')?.appendChild(newChips);
+                    }
+
+                    // Update task name to match registered name
+                    const nameEl = card.querySelector('.widget-plan__task-name');
+                    if (nameEl) nameEl.textContent = registeredTask.name;
+                } else {
+                    // Mark as unregistered task
+                    if (chipsEl) {
+                        chipsEl.innerHTML = '<span class="widget-plan__warn-chip">⚠ unregistered task</span>';
+                    } else {
+                        const warnChips = document.createElement('div');
+                        warnChips.className = 'widget-plan__task-chips';
+                        warnChips.innerHTML = '<span class="widget-plan__warn-chip">⚠ unregistered task</span>';
+                        card.querySelector('.widget-plan__task-body')?.appendChild(warnChips);
+                    }
+                }
+            });
+        } catch (err) {
+            console.warn('[WidgetManager] Failed to enrich plan with registry:', err);
         }
     }
 

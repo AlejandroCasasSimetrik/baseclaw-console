@@ -5367,6 +5367,18 @@ body {
   margin-top: 14px;
 }
 
+.widget-plan__warn-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  font-size: 9px;
+  font-weight: 600;
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+}
+
 /* ── Reviewer Auth Widget ──────────────────────────────────── */
 .widget-auth__reason {
   font-size: 12px;
