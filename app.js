@@ -379,8 +379,8 @@ function parsePlanWidgetData(text) {
     if (steps.length === 0) return null;
     if (steps.length === 1 && !sawPlanSignal) return null;
 
-    // Smart grouping: if too many steps, group every ~3 into a phase
-    if (steps.length > 10) {
+    // Smart grouping: only for extreme cases with 20+ steps
+    if (steps.length > 20) {
         const groupSize = Math.ceil(steps.length / Math.min(Math.ceil(steps.length / 3), 8));
         const grouped = [];
         for (let g = 0; g < steps.length; g += groupSize) {
