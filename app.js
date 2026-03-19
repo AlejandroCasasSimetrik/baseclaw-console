@@ -3557,10 +3557,19 @@ class InspectorManager {
 class WidgetManager {
     constructor() {
         this.contentEl = document.getElementById('canvas-panel-content');
-        this.panelTitle = document.querySelector('.canvas-panel__title');
+        this.panelDropdown = document.getElementById('canvas-panel-view-select');
         this.widgets = [];
         this._widgetCounter = 0;
+        this._activeView = 'all';
         this._showEmptyState();
+
+        // Wire dropdown for filtering
+        if (this.panelDropdown) {
+            this.panelDropdown.addEventListener('change', () => {
+                this._activeView = this.panelDropdown.value;
+                this._filterWidgetsByType(this._activeView);
+            });
+        }
     }
 
     /** Push a new widget into the panel and auto-open it */
@@ -3655,14 +3664,24 @@ class WidgetManager {
     }
 
     _updatePanelHeader(type) {
-        if (!this.panelTitle) return;
-        const labels = {
-            'ideation-question': '💡 Ideation',
-            'planning-tracker': '📋 Planning',
-            'reviewer-auth': '🔍 Review',
-            'reviewer-walkthrough': '🔍 Walkthrough',
-        };
-        this.panelTitle.textContent = labels[type] || 'Panel';
+        if (!this.panelDropdown) return;
+        // Auto-select the dropdown to match the widget type
+        const option = this.panelDropdown.querySelector(`option[value="${type}"]`);
+        if (option) {
+            this.panelDropdown.value = type;
+            this._activeView = type;
+            this._filterWidgetsByType(type);
+        }
+    }
+
+    _filterWidgetsByType(type) {
+        this.widgets.forEach(w => {
+            if (type === 'all' || w.type === type) {
+                w.el.style.display = '';
+            } else {
+                w.el.style.display = 'none';
+            }
+        });
     }
 
     _timestamp() {
@@ -3836,48 +3855,82 @@ class WidgetManager {
     // ── Planning Widget ──
 
     _renderPlanningWidget(id, data) {
-        const { title, steps, summary, executionMode } = data; // [{title, description, status: 'pending'|'active'|'done'}]
-        const planMeta = executionMode
-            ? `<div class="widget-plan__meta">
-                <span class="widget-plan__badge widget-plan__badge--${executionMode}">${escapeHtml(executionMode)}</span>
-               </div>`
-            : '';
+        const { title, steps = [], status = 'draft', summary } = data;
+        const statusLabel = { draft: 'Draft', approved: 'Approved', executing: 'Executing', completed: 'Completed', failed: 'Failed' };
+        const statusBadge = `<span class="widget-plan__status-badge widget-plan__status-badge--${status}">${statusLabel[status] || status}</span>`;
 
+        // Group steps: detect parallel groups via executionGroup or dependencies
         const stepsHtml = steps.map((step, i) => {
-            const statusClass = `widget-plan__step--${step.status || 'pending'}`;
+            const stepStatus = step.status || 'pending';
+            const statusClass = `widget-plan__task--${stepStatus}`;
             let dotContent = '';
-            if (step.status === 'done') dotContent = '✓';
-            else if (step.status === 'active') dotContent = '◉';
+            if (stepStatus === 'done') dotContent = '✓';
+            else if (stepStatus === 'active') dotContent = '◉';
+            else if (stepStatus === 'failed') dotContent = '✗';
             else dotContent = `${i + 1}`;
 
-            return `
-                <div class="widget-plan__step ${statusClass}">
-                    <div class="widget-plan__step-dot">${dotContent}</div>
-                    <div class="widget-plan__step-info">
-                        <div class="widget-plan__step-head">
-                            <div class="widget-plan__step-title">${escapeHtml(step.title)}</div>
-                            ${step.mode ? `<span class="widget-plan__step-mode widget-plan__step-mode--${escapeHtml(step.mode)}">${escapeHtml(step.mode)}</span>` : ''}
-                        </div>
-                        ${step.description ? `<div class="widget-plan__step-desc">${escapeHtml(step.description)}</div>` : ''}
+            // Skills chips
+            const skillsHtml = (step.requiredSkills || []).map(s =>
+                `<span class="widget-plan__skill-chip">${escapeHtml(s)}</span>`
+            ).join('');
+
+            // Tools chips
+            const toolsHtml = (step.requiredTools || []).map(t =>
+                `<span class="widget-plan__tool-chip">${escapeHtml(t)}</span>`
+            ).join('');
+
+            const chipsHtml = (skillsHtml || toolsHtml) ? `<div class="widget-plan__task-chips">${skillsHtml}${toolsHtml}</div>` : '';
+
+            // Parallel indicator
+            const isParallel = step.executionGroup && i > 0 && steps[i - 1]?.executionGroup === step.executionGroup;
+            const startsParallel = step.executionGroup && (i === 0 || steps[i - 1]?.executionGroup !== step.executionGroup);
+            const endsParallel = step.executionGroup && (i === steps.length - 1 || steps[i + 1]?.executionGroup !== step.executionGroup);
+
+            let parallelStart = '';
+            let parallelEnd = '';
+            if (startsParallel) parallelStart = `<div class="widget-plan__parallel-label">⑂ parallel</div><div class="widget-plan__parallel-group">`;
+            if (endsParallel) parallelEnd = `</div>`;
+
+            // Connector: sequential line between cards (skip if inside same parallel group)
+            const connector = (i > 0 && !isParallel) ? '<div class="widget-plan__connector"></div>' : '';
+
+            return `${connector}${parallelStart}
+                <div class="widget-plan__task-card ${statusClass}" data-step-index="${i}">
+                    <div class="widget-plan__task-dot">${dotContent}</div>
+                    <div class="widget-plan__task-body">
+                        <div class="widget-plan__task-name">${escapeHtml(step.taskName || step.title || 'Task')}</div>
+                        ${step.description ? `<div class="widget-plan__task-desc">${escapeHtml(step.description)}</div>` : ''}
+                        ${chipsHtml}
                     </div>
                 </div>
-            `;
+            ${parallelEnd}`;
         }).join('');
 
+        const acceptFooter = status === 'draft' ? `
+            <div class="widget-plan__actions">
+                <button class="widget-plan__accept-btn">✅ Accept Plan</button>
+                <div class="widget-plan__comment-row">
+                    <textarea class="widget-plan__comment-input" placeholder="💬 Add comments to iterate..." rows="2"></textarea>
+                    <button class="widget-plan__comment-send">Send</button>
+                </div>
+            </div>
+        ` : (status === 'approved' ? `<div class="widget-plan__accepted-badge">✓ Plan Accepted</div>` : '');
+
         return `
-            <div class="panel-widget panel-widget--planning" id="${id}">
+            <div class="panel-widget panel-widget--planning" id="${id}" data-widget-type="planning-tracker">
                 <div class="panel-widget__header">
                     <div class="panel-widget__agent">
                         <div class="panel-widget__agent-dot" style="background:#10b981;box-shadow:0 0 6px rgba(16,185,129,0.4)"></div>
                         <span style="color:#10b981">Planning Agent</span>
                     </div>
+                    ${statusBadge}
                     <span class="panel-widget__timestamp">${this._timestamp()}</span>
                 </div>
                 <div class="panel-widget__body">
                     <div class="widget-plan__title">${escapeHtml(title)}</div>
-                    ${planMeta}
                     ${summary ? `<div class="widget-plan__summary">${escapeHtml(summary)}</div>` : ''}
-                    <div class="widget-plan__steps">${stepsHtml}</div>
+                    <div class="widget-plan__pipeline">${stepsHtml}</div>
+                    ${acceptFooter}
                 </div>
             </div>
         `;
@@ -3887,15 +3940,73 @@ class WidgetManager {
     updatePlanStep(widgetId, stepIndex, newStatus) {
         const widget = this.widgets.find(w => w.id === widgetId);
         if (!widget) return;
-        const steps = widget.el.querySelectorAll('.widget-plan__step');
-        const step = steps[stepIndex];
-        if (!step) return;
+        const cards = widget.el.querySelectorAll('.widget-plan__task-card');
+        const card = cards[stepIndex];
+        if (!card) return;
 
-        step.className = `widget-plan__step widget-plan__step--${newStatus}`;
-        const dot = step.querySelector('.widget-plan__step-dot');
+        card.className = `widget-plan__task-card widget-plan__task--${newStatus}`;
+        const dot = card.querySelector('.widget-plan__task-dot');
         if (newStatus === 'done') dot.textContent = '✓';
         else if (newStatus === 'active') dot.textContent = '◉';
+        else if (newStatus === 'failed') dot.textContent = '✗';
         else dot.textContent = `${stepIndex + 1}`;
+    }
+
+    // ── Wire Planning Widget ──
+
+    _wirePlanningWidget(widget) {
+        const el = widget.el;
+
+        // Accept button
+        const acceptBtn = el.querySelector('.widget-plan__accept-btn');
+        if (acceptBtn) {
+            acceptBtn.addEventListener('click', async () => {
+                acceptBtn.disabled = true;
+                acceptBtn.textContent = '⏳ Accepting...';
+
+                // Send acceptance message via chat
+                const chat = window.__baseclaw?.chat;
+                if (chat) {
+                    await chat.sendProgrammatic('[Plan Accepted] The user has approved the plan. Proceed with execution.');
+                }
+
+                // Update UI to show accepted
+                const actions = el.querySelector('.widget-plan__actions');
+                if (actions) {
+                    actions.innerHTML = '<div class="widget-plan__accepted-badge">✓ Plan Accepted</div>';
+                }
+            });
+        }
+
+        // Comment send button
+        const commentSend = el.querySelector('.widget-plan__comment-send');
+        const commentInput = el.querySelector('.widget-plan__comment-input');
+        if (commentSend && commentInput) {
+            const sendComment = async () => {
+                const text = commentInput.value.trim();
+                if (!text) return;
+
+                commentSend.disabled = true;
+                commentSend.textContent = '⏳';
+
+                const chat = window.__baseclaw?.chat;
+                if (chat) {
+                    await chat.sendProgrammatic(`[Plan Feedback] The user has comments on the plan: ${text}`);
+                }
+
+                commentInput.value = '';
+                commentSend.disabled = false;
+                commentSend.textContent = 'Send';
+            };
+
+            commentSend.addEventListener('click', sendComment);
+            commentInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    sendComment();
+                }
+            });
+        }
     }
 
     // ── Reviewer Auth Widget ──
@@ -4066,13 +4177,15 @@ class WidgetManager {
             case 'ideation-question':
                 this._wireIdeationWidget(widget);
                 break;
+            case 'planning-tracker':
+                this._wirePlanningWidget(widget);
+                break;
             case 'reviewer-auth':
                 this._wireReviewerAuthWidget(widget);
                 break;
             case 'reviewer-walkthrough':
                 this._wireWalkthroughWidget(widget);
                 break;
-            // planning-tracker is static, no wiring needed
         }
     }
 }

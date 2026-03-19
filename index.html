@@ -176,7 +176,13 @@
                 <div class="canvas-panel-overlay" id="canvas-panel-overlay">
                     <div class="canvas-panel" id="canvas-panel">
                         <div class="canvas-panel__header">
-                            <span class="canvas-panel__title">Panel</span>
+                            <select class="canvas-panel__dropdown" id="canvas-panel-view-select">
+                                <option value="all">📋 All Widgets</option>
+                                <option value="planning-tracker">📋 Planning</option>
+                                <option value="ideation-question">💡 Ideation</option>
+                                <option value="reviewer-walkthrough">🔍 Review</option>
+                                <option value="reviewer-auth">🎯 Interactive</option>
+                            </select>
                             <button class="canvas-panel__close" id="btn-panel-close">✕</button>
                         </div>
                         <div class="canvas-panel__content" id="canvas-panel-content">
