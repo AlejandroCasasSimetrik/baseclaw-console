@@ -1582,18 +1582,19 @@ class ChatManager {
     async send() {
         const text = this.inputEl.value.trim();
         if (!text && this.pendingFiles.length === 0) return;
+
+        // Clear input immediately — don't wait for the response
+        this.inputEl.value = '';
+        this.inputEl.style.height = 'auto';
+
         const attachments = [...this.pendingFiles];
-        const submitted = await this._submitChatTurn({
+        this.clearFiles();
+
+        await this._submitChatTurn({
             text,
             attachments,
             echoUser: true,
         });
-
-        if (submitted) {
-            this.clearFiles();
-            this.inputEl.value = '';
-            this.inputEl.style.height = 'auto';
-        }
     }
 
     handleSSEEvent(event, data) {
