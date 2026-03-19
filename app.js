@@ -342,10 +342,14 @@ function parsePlanWidgetData(text) {
             continue;
         }
 
-        const listMatch = rawLine.match(/^\s*(?:\d+[\.\)]|[-*•])\s+(.+)$/);
-        if (listMatch) {
+        // Top-level list item (numbered or unnumbered at root indent level)
+        const topLevelMatch = rawLine.match(/^(?:\d+[.\)]|[-*•])\s+(.+)$/);
+        // Sub-step (indented bullet under a top-level step)
+        const subStepMatch = !topLevelMatch && rawLine.match(/^\s{2,}(?:[-*•]|\d+[.\)])\s+(.+)$/);
+
+        if (topLevelMatch) {
             sawPlanSignal = true;
-            const content = normalizeMarkdownLine(listMatch[1]);
+            const content = normalizeMarkdownLine(topLevelMatch[1]);
             const { title: stepTitle, description } = splitPlanStepContent(content);
             if (!stepTitle) continue;
             currentStep = {
@@ -353,8 +357,17 @@ function parsePlanWidgetData(text) {
                 description,
                 status: 'pending',
                 mode: inferPlanMode(content, currentMode) || 'sequential',
+                subSteps: [],
             };
             steps.push(currentStep);
+            continue;
+        }
+
+        if (subStepMatch && currentStep) {
+            const subContent = normalizeMarkdownLine(subStepMatch[1]);
+            if (subContent) {
+                currentStep.subSteps.push(subContent);
+            }
             continue;
         }
 
@@ -365,6 +378,28 @@ function parsePlanWidgetData(text) {
 
     if (steps.length === 0) return null;
     if (steps.length === 1 && !sawPlanSignal) return null;
+
+    // Smart grouping: if too many steps, group every ~3 into a phase
+    if (steps.length > 10) {
+        const groupSize = Math.ceil(steps.length / Math.min(Math.ceil(steps.length / 3), 8));
+        const grouped = [];
+        for (let g = 0; g < steps.length; g += groupSize) {
+            const chunk = steps.slice(g, g + groupSize);
+            if (chunk.length === 1) {
+                grouped.push(chunk[0]);
+            } else {
+                grouped.push({
+                    title: chunk[0].title,
+                    description: chunk.map(s => s.title).join(', '),
+                    status: 'pending',
+                    mode: chunk[0].mode || 'sequential',
+                    subSteps: chunk.map(s => s.title),
+                });
+            }
+        }
+        steps.length = 0;
+        steps.push(...grouped);
+    }
 
     const modes = new Set(steps.map((step) => step.mode).filter(Boolean));
     const executionMode = modes.has('parallel') && modes.has('sequential')
@@ -3894,6 +3929,18 @@ class WidgetManager {
             // Connector: sequential line between cards (skip if inside same parallel group)
             const connector = (i > 0 && !isParallel) ? '<div class="widget-plan__connector"></div>' : '';
 
+            // Sub-steps (collapsible if > 2)
+            const subs = step.subSteps || [];
+            let subStepsHtml = '';
+            if (subs.length > 0) {
+                const subItems = subs.map(s => `<li>${escapeHtml(s)}</li>`).join('');
+                const collapsible = subs.length > 2;
+                subStepsHtml = `<div class="widget-plan__substeps${collapsible ? ' widget-plan__substeps--collapsed' : ''}">
+                    <ul>${subItems}</ul>
+                    ${collapsible ? '<button class="widget-plan__substeps-toggle">Show ' + subs.length + ' sub-steps ▸</button>' : ''}
+                </div>`;
+            }
+
             return `${connector}${parallelStart}
                 <div class="widget-plan__task-card ${statusClass}" data-step-index="${i}">
                     <div class="widget-plan__task-dot">${dotContent}</div>
@@ -3901,6 +3948,7 @@ class WidgetManager {
                         <div class="widget-plan__task-name">${escapeHtml(step.taskName || step.title || 'Task')}</div>
                         ${step.description ? `<div class="widget-plan__task-desc">${escapeHtml(step.description)}</div>` : ''}
                         ${chipsHtml}
+                        ${subStepsHtml}
                     </div>
                 </div>
             ${parallelEnd}`;
@@ -3959,6 +4007,17 @@ class WidgetManager {
 
         // Enrich with registry data (async, updates DOM after fetch)
         this._enrichPlanWithRegistry(widget);
+
+        // Sub-step toggle buttons
+        el.querySelectorAll('.widget-plan__substeps-toggle').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const container = btn.closest('.widget-plan__substeps');
+                if (!container) return;
+                const collapsed = container.classList.toggle('widget-plan__substeps--collapsed');
+                const count = container.querySelectorAll('li').length;
+                btn.textContent = collapsed ? `Show ${count} sub-steps ▸` : 'Hide sub-steps ▾';
+            });
+        });
 
         // Accept button
         const acceptBtn = el.querySelector('.widget-plan__accept-btn');
