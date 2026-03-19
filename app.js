@@ -153,6 +153,14 @@ function cleanQuestionText(text) {
     }
     return normalized.replace(/\s*\([^)]*\)\s*$/, '').trim();
 }
+function extractQuestionText(text) {
+    const normalized = normalizeMarkdownLine(stripListMarker(text));
+    if (!normalized) return '';
+
+    const questionStart = normalized.search(/\b(what|which|who|when|where|why|how)\b/i);
+    const candidate = questionStart >= 0 ? normalized.slice(questionStart) : normalized;
+    return cleanQuestionText(candidate);
+}
 function buildQuestionFallbackOptions(question) {
     const lower = String(question || '').toLowerCase();
 
@@ -237,7 +245,25 @@ function normalizeCanvasWidgetPayload(widget) {
 function parseQuestionWidgetData(text) {
     const lines = String(text || '').replace(/\r/g, '').split('\n');
     const questions = [];
+    const seenQuestions = new Set();
     let current = null;
+
+    const addQuestion = (questionText, options = null) => {
+        const question = extractQuestionText(questionText);
+        const key = question.toLowerCase();
+        if (!question || seenQuestions.has(key)) return null;
+        seenQuestions.add(key);
+        const entry = {
+            question,
+            inlineOptions: [],
+            bulletOptions: [],
+        };
+        if (Array.isArray(options) && options.length > 0) {
+            entry.inlineOptions = [...options];
+        }
+        questions.push(entry);
+        return entry;
+    };
 
     for (const rawLine of lines) {
         const normalized = normalizeMarkdownLine(rawLine);
@@ -266,15 +292,18 @@ function parseQuestionWidgetData(text) {
         const candidate = normalizeMarkdownLine(numberedMatch ? numberedMatch[1] : rawLine);
         if (!candidate.includes('?')) continue;
 
-        const question = cleanQuestionText(candidate);
-        if (!question) continue;
+        current = addQuestion(candidate, extractInlineChoiceOptions(candidate));
+    }
 
-        current = {
-            question,
-            inlineOptions: extractInlineChoiceOptions(candidate),
-            bulletOptions: [],
-        };
-        questions.push(current);
+    const normalizedText = String(text || '')
+        .replace(/\r/g, ' ')
+        .replace(/\n+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const inlineQuestionMatches = normalizedText.match(/[^?]{0,220}\?/g) || [];
+    for (const match of inlineQuestionMatches) {
+        if (!looksLikeQuestionPrompt(match)) continue;
+        addQuestion(match);
     }
 
     if (questions.length === 0) return null;
@@ -814,6 +843,10 @@ class ChatManager {
         this.messagesEl = $('#chat-messages');
         this.inputEl = $('#chat-input');
         this.sendBtn = $('#btn-send');
+        this.queueBannerEl = $('#chat-queue-banner');
+        this.queueCountEl = $('#chat-queue-count');
+        this.queuePreviewEl = $('#chat-queue-preview');
+        this.clearQueueBtn = $('#btn-clear-queued');
         this.emptyState = $('#empty-state');
         this.flowViz = flowViz;
         this.isProcessing = false;
@@ -822,6 +855,11 @@ class ChatManager {
         this._thinkingTimer = null;
         this._lastSpecialist = null;
         this._activeThinkingStepData = [];
+        this._activeRequestController = null;
+        this._activeRequestId = null;
+        this._nextRequestId = 0;
+        this._queuedTurns = [];
+        this._queueDrainScheduled = false;
 
         this.inputEl.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
@@ -834,9 +872,11 @@ class ChatManager {
         this.inputEl.addEventListener('input', () => {
             this.inputEl.style.height = 'auto';
             this.inputEl.style.height = Math.min(this.inputEl.scrollHeight, 120) + 'px';
+            this._refreshComposerState();
         });
 
         this.sendBtn.addEventListener('click', () => this.send());
+        this.clearQueueBtn?.addEventListener('click', () => this.clearQueuedTurns());
 
         // Listen for RAG pipeline completion events (fired by InspectorManager via SSE)
         this._ragLoadingEl = null;
@@ -844,6 +884,8 @@ class ChatManager {
         document.addEventListener('rag-pipeline-complete', (e) => {
             this._resolveRAGLoading(e.detail);
         });
+
+        this._refreshComposerState();
     }
 
     hideEmptyState() {
@@ -950,12 +992,21 @@ class ChatManager {
             <div class="thinking-steps__header" role="button" tabindex="0" aria-expanded="true">
                 <div class="thinking-steps__spinner"></div>
                 <span class="thinking-steps__title">Thinking…</span>
-                <span class="thinking-steps__timer">0s</span>
+                <div class="thinking-steps__controls">
+                    <span class="thinking-steps__timer">0s</span>
+                    <button class="thinking-steps__stop-btn" type="button">Stop</button>
+                </div>
             </div>
             <div class="thinking-steps__body"></div>
         `;
         this.messagesEl.appendChild(container);
         this._bindThinkingContainerToggle(container);
+        const stopBtn = container.querySelector('.thinking-steps__stop-btn');
+        stopBtn?.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            this.stopActiveTurn();
+        });
         this._setThinkingContainerExpanded(container, true);
         this.scrollToBottom();
 
@@ -1344,22 +1395,27 @@ class ChatManager {
         const spinner = container.querySelector('.thinking-steps__spinner');
         const title = container.querySelector('.thinking-steps__title');
         const timer = container.querySelector('.thinking-steps__timer');
+        const stopBtn = container.querySelector('.thinking-steps__stop-btn');
+        const wasStopped = keepExpanded === 'stopped';
 
         // Replace spinner with checkmark (CSS handles via ::after)
         if (spinner) {
-            spinner.classList.add('thinking-steps__spinner--done');
+            spinner.classList.add(wasStopped ? 'thinking-steps__spinner--stopped' : 'thinking-steps__spinner--done');
         }
-        container.classList.add('thinking-steps--done');
+        container.classList.add(wasStopped ? 'thinking-steps--stopped' : 'thinking-steps--done');
+        stopBtn?.remove();
 
         // Update title to show completion
         const stepCount = body ? body.querySelectorAll('.thinking-step').length : 0;
         if (title) {
             const duration = durationMs ? `${(durationMs / 1000).toFixed(1)}s` : (timer?.textContent || '');
-            title.textContent = `✓ Completed in ${duration} · ${stepCount} step${stepCount !== 1 ? 's' : ''}`;
+            title.textContent = wasStopped
+                ? `■ Stopped after ${duration} · ${stepCount} step${stepCount !== 1 ? 's' : ''}`
+                : `✓ Completed in ${duration} · ${stepCount} step${stepCount !== 1 ? 's' : ''}`;
         }
 
         // Keep the trace in the DOM, but collapse it into a compact summary by default.
-        this._setThinkingContainerExpanded(container, keepExpanded && stepCount > 0);
+        this._setThinkingContainerExpanded(container, keepExpanded === true && stepCount > 0);
 
         // Clear reference
         this._activeThinkingContainer = null;
@@ -1378,12 +1434,170 @@ class ChatManager {
         });
     }
 
+    _getDraftSnapshot() {
+        return {
+            text: this.inputEl.value.trim(),
+            attachments: [...this.pendingFiles],
+        };
+    }
+
+    _formatQueuedTurnPreview(turn) {
+        const text = truncateText(turn?.text || '', 80);
+        const attachmentCount = Array.isArray(turn?.attachments) ? turn.attachments.length : 0;
+
+        if (text && attachmentCount > 0) {
+            return `${text} · ${attachmentCount} file${attachmentCount === 1 ? '' : 's'}`;
+        }
+        if (text) return text;
+        if (attachmentCount > 0) {
+            return `${attachmentCount} queued file${attachmentCount === 1 ? '' : 's'}`;
+        }
+        return 'Queued message';
+    }
+
+    _setSendButtonMode(mode) {
+        this.sendBtn.classList.toggle('btn-send--stop', mode === 'stop');
+        this.sendBtn.classList.toggle('btn-send--queue', mode === 'queue');
+
+        if (mode === 'stop') {
+            this.sendBtn.textContent = '■';
+            this.sendBtn.dataset.tooltip = 'Stop current response';
+            this.sendBtn.setAttribute('aria-label', 'Stop current response');
+            return;
+        }
+
+        if (mode === 'queue') {
+            this.sendBtn.textContent = '⤴';
+            this.sendBtn.dataset.tooltip = 'Queue message';
+            this.sendBtn.setAttribute('aria-label', 'Queue message');
+            return;
+        }
+
+        this.sendBtn.textContent = '➤';
+        this.sendBtn.dataset.tooltip = 'Send';
+        this.sendBtn.setAttribute('aria-label', 'Send');
+    }
+
+    _renderQueueBanner() {
+        if (!this.queueBannerEl || !this.queueCountEl || !this.queuePreviewEl) return;
+
+        const count = this._queuedTurns.length;
+        if (count === 0) {
+            this.queueBannerEl.hidden = true;
+            this.queuePreviewEl.textContent = '';
+            return;
+        }
+
+        this.queueCountEl.textContent = `${count} queued message${count === 1 ? '' : 's'}`;
+        this.queuePreviewEl.textContent = this._formatQueuedTurnPreview(this._queuedTurns[0]);
+        this.queueBannerEl.hidden = false;
+    }
+
+    _refreshComposerState() {
+        const draft = this._getDraftSnapshot();
+        const hasDraft = Boolean(draft.text) || draft.attachments.length > 0;
+
+        if (this.isProcessing) {
+            this._setSendButtonMode(hasDraft ? 'queue' : 'stop');
+        } else {
+            this._setSendButtonMode('send');
+        }
+
+        this._renderQueueBanner();
+    }
+
+    _clearComposerDraft() {
+        this.inputEl.value = '';
+        this.inputEl.style.height = 'auto';
+        this.clearFiles();
+        this._refreshComposerState();
+    }
+
+    queueChatTurn({ text, attachments = [] }) {
+        const nextTurn = {
+            text: String(text || '').trim(),
+            attachments: [...attachments],
+        };
+        if (!nextTurn.text && nextTurn.attachments.length === 0) return false;
+
+        const wasEmpty = this._queuedTurns.length === 0;
+        this._queuedTurns.push(nextTurn);
+        this._refreshComposerState();
+
+        if (wasEmpty) {
+            this.addMessage('system', 'Queued your next message. It will send as soon as the current response finishes or is stopped.');
+        }
+
+        return true;
+    }
+
+    clearQueuedTurns() {
+        const removed = this._queuedTurns.length;
+        if (removed === 0) return;
+
+        this._queuedTurns = [];
+        this._refreshComposerState();
+        this.addMessage('system', `Cleared ${removed} queued message${removed === 1 ? '' : 's'}.`);
+    }
+
+    _scheduleQueuedTurnDrain() {
+        if (this.isProcessing || this._queuedTurns.length === 0 || this._queueDrainScheduled) return;
+
+        this._queueDrainScheduled = true;
+        queueMicrotask(async () => {
+            this._queueDrainScheduled = false;
+            if (this.isProcessing || this._queuedTurns.length === 0) return;
+
+            const nextTurn = this._queuedTurns.shift();
+            this._refreshComposerState();
+            if (!nextTurn) return;
+
+            await this._submitChatTurn({
+                text: nextTurn.text,
+                attachments: nextTurn.attachments,
+                echoUser: true,
+            });
+        });
+    }
+
+    stopActiveTurn() {
+        if (!this.isProcessing) return false;
+
+        const controller = this._activeRequestController;
+        this._activeRequestController = null;
+        this._activeRequestId = null;
+        this.isProcessing = false;
+
+        if (controller && !controller.signal.aborted) {
+            controller.abort();
+        }
+
+        this.collapseThinkingSteps(undefined, { keepExpanded: 'stopped' });
+        this.removeTypingIndicator();
+        this._lastSpecialist = null;
+        this._activeThinkingStepData = [];
+        this.addMessage(
+            'system',
+            this._queuedTurns.length > 0
+                ? 'Stopped the current response. Sending the queued message next.'
+                : 'Stopped the current response.'
+        );
+        this._refreshComposerState();
+        this.inputEl.focus();
+        this._scheduleQueuedTurnDrain();
+        return true;
+    }
+
     async _submitChatTurn({ text, attachments = [], echoUser = true }) {
         if (!text && attachments.length === 0) return false;
         if (this.isProcessing) return false;
 
+        const requestId = ++this._nextRequestId;
+        const controller = new AbortController();
+        this._activeRequestController = controller;
+        this._activeRequestId = requestId;
         this.isProcessing = true;
-        this.sendBtn.disabled = true;
+        this._refreshComposerState();
 
         if (echoUser) {
             this.addMessage('user', text || '(Voice/File message)', { attachments });
@@ -1405,6 +1619,7 @@ class ChatManager {
                         'Content-Type': 'application/json',
                         'Accept': 'text/event-stream',
                     },
+                    signal: controller.signal,
                     body: JSON.stringify({ message: text }),
                 });
 
@@ -1413,14 +1628,19 @@ class ChatManager {
                     this.removeTypingIndicator();
                     const err = await res.json().catch(() => ({}));
                     this.addMessage('system', `Error: ${err.error || res.statusText}`);
-                    this.isProcessing = false;
-                    this.sendBtn.disabled = false;
+                    if (this._activeRequestId === requestId) {
+                        this._activeRequestId = null;
+                        this._activeRequestController = null;
+                        this.isProcessing = false;
+                    }
+                    this._refreshComposerState();
                     return false;
                 }
 
                 const reader = res.body.getReader();
                 const decoder = new TextDecoder();
                 let buffer = '';
+                let sawTerminalEvent = false;
                 const processSSEBlock = (block) => {
                     if (!block || !block.trim()) return;
 
@@ -1443,8 +1663,11 @@ class ChatManager {
                     if (!eventName || dataLines.length === 0) return;
 
                     try {
+                        if (eventName === 'done' || eventName === 'error') {
+                            sawTerminalEvent = true;
+                        }
                         const data = JSON.parse(dataLines.join('\n'));
-                        this.handleSSEEvent(eventName, data);
+                        this.handleSSEEvent(eventName, data, requestId);
                     } catch (err) {
                         console.warn('[SSE] Failed to parse event payload:', err);
                     }
@@ -1466,28 +1689,65 @@ class ChatManager {
                     processSSEBlock(buffer);
                 }
 
-                if (this._activeThinkingContainer) {
+                if (this._activeRequestId === requestId && !controller.signal.aborted && !sawTerminalEvent) {
+                    this.collapseThinkingSteps();
+                    this.removeTypingIndicator();
+                    this._lastSpecialist = null;
+                    this._activeThinkingStepData = [];
+                    this.addMessage('system', 'Stream ended before a final response arrived.');
+                } else if (this._activeRequestId === requestId && this._activeThinkingContainer) {
                     this.collapseThinkingSteps();
                 }
             } catch (err) {
-                this.collapseThinkingSteps();
-                this.removeTypingIndicator();
-                this.addMessage('system', `Network error: ${err.message}`);
+                if (!controller.signal.aborted) {
+                    this.collapseThinkingSteps();
+                    this.removeTypingIndicator();
+                    this.addMessage('system', `Network error: ${err.message}`);
+                }
             }
         }
 
-        this.isProcessing = false;
-        this.sendBtn.disabled = false;
+        if (this._activeRequestId === requestId) {
+            this._activeRequestId = null;
+            this._activeRequestController = null;
+            this.isProcessing = false;
+        }
+        this._refreshComposerState();
         this.inputEl.focus();
+        this._scheduleQueuedTurnDrain();
         return true;
     }
 
     async sendProgrammatic(text) {
+        const normalized = String(text || '').trim();
+        if (this.isProcessing) {
+            return this.queueChatTurn({
+                text: normalized,
+                attachments: [],
+            });
+        }
+
         return this._submitChatTurn({
-            text: String(text || '').trim(),
+            text: normalized,
             attachments: [],
             echoUser: true,
         });
+    }
+
+    _settleActiveRequest(requestId, { abort = false } = {}) {
+        if (requestId === null || this._activeRequestId !== requestId) return;
+
+        const controller = this._activeRequestController;
+        this._activeRequestId = null;
+        this._activeRequestController = null;
+        this.isProcessing = false;
+
+        if (abort && controller && !controller.signal.aborted) {
+            controller.abort();
+        }
+
+        this._refreshComposerState();
+        this._scheduleQueuedTurnDrain();
     }
 
     _isHITLResponse(response) {
@@ -1503,7 +1763,12 @@ class ChatManager {
 
         if (agent === 'reviewer' && this._isHITLResponse(response)) {
             window.__baseclaw?.hitlPanel?.poll?.();
-            return { launched: true, suppressChat: true, type: 'reviewer-auth' };
+            return {
+                launched: true,
+                suppressChat: true,
+                type: 'reviewer-auth',
+                cueMessage: 'Opened the human review widget in the canvas.',
+            };
         }
 
         if (agent === 'ideation') {
@@ -1517,7 +1782,12 @@ class ChatManager {
                     const followUp = buildQuestionAnswerMessage(questionData.questions, answers);
                     await this.sendProgrammatic(followUp);
                 }, { key: 'ideation-current' });
-                return { launched: true, suppressChat: true, type: 'ideation-question' };
+                return {
+                    launched: true,
+                    suppressChat: true,
+                    type: 'ideation-question',
+                    cueMessage: 'Opened ideation questions in the canvas.',
+                };
             }
             return { launched: false, suppressChat: false };
         }
@@ -1526,7 +1796,12 @@ class ChatManager {
             const planData = parsePlanWidgetData(response);
             if (planData) {
                 widgetManager.pushWidget('planning-tracker', planData);
-                return { launched: true, suppressChat: true, type: 'planning-tracker' };
+                return {
+                    launched: true,
+                    suppressChat: true,
+                    type: 'planning-tracker',
+                    cueMessage: 'Opened the planning widget in the canvas.',
+                };
             }
             return { launched: false, suppressChat: false };
         }
@@ -1535,7 +1810,12 @@ class ChatManager {
             const walkthroughData = buildWalkthroughWidgetData(response, traceSteps);
             if (walkthroughData) {
                 widgetManager.pushWidget('reviewer-walkthrough', walkthroughData);
-                return { launched: true, suppressChat: true, type: 'reviewer-walkthrough' };
+                return {
+                    launched: true,
+                    suppressChat: true,
+                    type: 'reviewer-walkthrough',
+                    cueMessage: 'Opened the review walkthrough in the canvas.',
+                };
             }
         }
 
@@ -1544,22 +1824,43 @@ class ChatManager {
 
     async send() {
         const text = this.inputEl.value.trim();
-        if (!text && this.pendingFiles.length === 0) return;
         const attachments = [...this.pendingFiles];
+
+        if (this.isProcessing) {
+            if (text || attachments.length > 0) {
+                const queued = this.queueChatTurn({ text, attachments });
+                if (queued) {
+                    this._clearComposerDraft();
+                }
+            } else {
+                this.stopActiveTurn();
+            }
+            return;
+        }
+
+        if (!text && attachments.length === 0) return;
+
+        this._clearComposerDraft();
         const submitted = await this._submitChatTurn({
             text,
             attachments,
             echoUser: true,
         });
 
-        if (submitted) {
-            this.clearFiles();
-            this.inputEl.value = '';
+        if (!submitted) {
+            this.inputEl.value = text;
+            this.pendingFiles = [...attachments];
+            this.renderFilePreview();
             this.inputEl.style.height = 'auto';
+            this.inputEl.style.height = Math.min(this.inputEl.scrollHeight, 120) + 'px';
         }
     }
 
-    handleSSEEvent(event, data) {
+    handleSSEEvent(event, data, requestId = null) {
+        if (requestId !== null && this._activeRequestId !== requestId) {
+            return;
+        }
+
         if (event === 'node_start') {
             // Real-time node transition — add thinking step + update canvas
             const agent = data.agent || data.node;
@@ -1595,15 +1896,23 @@ class ChatManager {
                     durationMs: data.durationMs,
                     traceContainer,
                 });
+            } else if (widgetLaunch?.launched) {
+                const cueMessage = widgetLaunch?.cueMessage || 'Opened a widget in the canvas.';
+                window.openCanvasPanel?.();
+                this.addMessage('system', cueMessage, {
+                    traceContainer,
+                });
             }
 
             window.__baseclaw?.hitlPanel?.poll?.();
+            this._settleActiveRequest(requestId, { abort: true });
         } else if (event === 'error') {
             this.collapseThinkingSteps();
             this.removeTypingIndicator();
             this._lastSpecialist = null;
             this._activeThinkingStepData = [];
             this.addMessage('system', `Error: ${data.error}`);
+            this._settleActiveRequest(requestId, { abort: true });
         }
     }
 
@@ -1725,6 +2034,8 @@ class ChatManager {
         } else {
             strip.classList.remove('has-files');
         }
+
+        this._refreshComposerState();
     }
 }
 
@@ -3669,12 +3980,10 @@ class WidgetManager {
 
     // ── Ideation Widget: Multi-choice questions one by one ──
 
-    _renderIdeationWidget(id, data) {
-        const questions = Array.isArray(data.questions)
-            ? data.questions
-            : [{ question: data.question || data.reason || 'Question', options: data.options || [] }];
-        const q = questions[0];
-        const progressText = questions.length > 1 ? `Question 1 of ${questions.length}` : '';
+    _renderIdeationQuestionBody(questions, idx) {
+        const q = questions[idx];
+        const progressText = questions.length > 1 ? `Question ${idx + 1} of ${questions.length}` : '';
+        const isLastQuestion = idx >= questions.length - 1;
 
         const optionsHtml = (q.options || []).map((opt, i) => {
             const normalizedOpt = normalizeWidgetOption(opt);
@@ -3690,6 +3999,30 @@ class WidgetManager {
         }).join('');
 
         return `
+            ${progressText ? `<div class="widget-question__progress">${progressText}</div>` : ''}
+            <div class="widget-question__text">${escapeHtml(q.question)}</div>
+            <div class="widget-options">${optionsHtml}
+                <div class="widget-option widget-option--write" data-index="__write">
+                    <div class="widget-option__radio"></div>
+                    <span class="widget-option__label">✏️ Write your own answer</span>
+                </div>
+            </div>
+            <div class="widget-write-input">
+                <textarea placeholder="Type your answer…"></textarea>
+            </div>
+            <div class="widget-submit">
+                <button type="button" class="widget-submit__back" ${idx === 0 ? 'hidden' : ''}>Back</button>
+                <button type="button" class="widget-submit__btn">${isLastQuestion ? 'Submit' : 'Next'}</button>
+            </div>
+        `;
+    }
+
+    _renderIdeationWidget(id, data) {
+        const questions = Array.isArray(data.questions)
+            ? data.questions
+            : [{ question: data.question || data.reason || 'Question', options: data.options || [] }];
+
+        return `
             <div class="panel-widget panel-widget--ideation" id="${id}" data-current-q="0" data-total-q="${questions.length}">
                 <div class="panel-widget__header">
                     <div class="panel-widget__agent">
@@ -3699,20 +4032,7 @@ class WidgetManager {
                     <span class="panel-widget__timestamp">${this._timestamp()}</span>
                 </div>
                 <div class="panel-widget__body">
-                    ${progressText ? `<div class="widget-question__progress">${progressText}</div>` : ''}
-                    <div class="widget-question__text">${escapeHtml(q.question)}</div>
-                    <div class="widget-options">${optionsHtml}
-                        <div class="widget-option widget-option--write" data-index="__write">
-                            <div class="widget-option__radio"></div>
-                            <span class="widget-option__label">✏️ Write your own answer</span>
-                        </div>
-                    </div>
-                    <div class="widget-write-input">
-                        <textarea placeholder="Type your answer…"></textarea>
-                    </div>
-                    <div class="widget-submit">
-                        <button class="widget-submit__btn">Submit</button>
-                    </div>
+                    ${this._renderIdeationQuestionBody(questions, 0)}
                 </div>
             </div>
         `;
@@ -3726,49 +4046,144 @@ class WidgetManager {
         if (!Array.isArray(widget.answers) || widget.answers.length !== allQuestions.length) {
             widget.answers = new Array(allQuestions.length).fill('');
         }
+        if (!Array.isArray(widget.answerDrafts) || widget.answerDrafts.length !== allQuestions.length) {
+            widget.answerDrafts = new Array(allQuestions.length).fill(null);
+        }
         const answers = widget.answers;
+        const answerDrafts = widget.answerDrafts;
 
         const wireCurrentQuestion = () => {
+            const currentQ = parseInt(el.dataset.currentQ || '0', 10);
+            const currentQuestion = allQuestions[currentQ];
             const options = el.querySelectorAll('.widget-option');
             const submitBtn = el.querySelector('.widget-submit__btn');
+            const backBtn = el.querySelector('.widget-submit__back');
             const writeInput = el.querySelector('.widget-write-input');
             const writeTextarea = writeInput?.querySelector('textarea');
             let selected = null;
 
+            const updateSubmitState = () => {
+                const writeValue = writeTextarea?.value.trim() || '';
+                const isEnabled = selected === '__write' ? Boolean(writeValue) : selected !== null;
+                submitBtn?.classList.toggle('widget-submit__btn--enabled', isEnabled);
+            };
+
+            const selectOption = (index) => {
+                selected = index;
+                options.forEach(o => o.classList.toggle('widget-option--selected', o.dataset.index === index));
+                if (selected === '__write') {
+                    writeInput?.classList.add('widget-write-input--visible');
+                } else {
+                    writeInput?.classList.remove('widget-write-input--visible');
+                }
+                updateSubmitState();
+            };
+
+            const persistDraft = () => {
+                if (selected === '__write') {
+                    answerDrafts[currentQ] = {
+                        mode: 'write',
+                        value: writeTextarea?.value || answers[currentQ] || '',
+                    };
+                    return;
+                }
+                if (selected !== null) {
+                    const optionIndex = parseInt(selected, 10);
+                    if (!Number.isNaN(optionIndex) && currentQuestion?.options?.[optionIndex]) {
+                        answerDrafts[currentQ] = {
+                            mode: 'option',
+                            index: optionIndex,
+                            value: getWidgetOptionLabel(currentQuestion.options[optionIndex]),
+                        };
+                    }
+                }
+            };
+
+            const restoreDraft = () => {
+                const draft = answerDrafts[currentQ];
+                if (draft?.mode === 'write') {
+                    if (writeTextarea) writeTextarea.value = draft.value || '';
+                    selectOption('__write');
+                    return;
+                }
+                if (draft?.mode === 'option' && Number.isInteger(draft.index) && currentQuestion?.options?.[draft.index]) {
+                    selectOption(String(draft.index));
+                    return;
+                }
+
+                const existingAnswer = answers[currentQ] || '';
+                if (!existingAnswer) {
+                    updateSubmitState();
+                    return;
+                }
+
+                const matchedIndex = (currentQuestion?.options || []).findIndex((option) => (
+                    getWidgetOptionLabel(option) === existingAnswer
+                ));
+                if (matchedIndex >= 0) {
+                    answerDrafts[currentQ] = {
+                        mode: 'option',
+                        index: matchedIndex,
+                        value: existingAnswer,
+                    };
+                    selectOption(String(matchedIndex));
+                    return;
+                }
+
+                if (writeTextarea) writeTextarea.value = existingAnswer;
+                answerDrafts[currentQ] = {
+                    mode: 'write',
+                    value: existingAnswer,
+                };
+                selectOption('__write');
+            };
+
             options.forEach(opt => {
                 opt.addEventListener('click', () => {
-                    options.forEach(o => o.classList.remove('widget-option--selected'));
-                    opt.classList.add('widget-option--selected');
-                    selected = opt.dataset.index;
-
+                    selectOption(opt.dataset.index);
                     if (selected === '__write') {
-                        writeInput.classList.add('widget-write-input--visible');
                         writeTextarea?.focus();
-                    } else {
-                        writeInput.classList.remove('widget-write-input--visible');
                     }
-
-                    submitBtn.classList.add('widget-submit__btn--enabled');
                 });
             });
 
             // Enable submit when write-your-own has text
             writeTextarea?.addEventListener('input', () => {
-                if (selected === '__write' && writeTextarea.value.trim()) {
-                    submitBtn.classList.add('widget-submit__btn--enabled');
+                if (selected === '__write') {
+                    answerDrafts[currentQ] = {
+                        mode: 'write',
+                        value: writeTextarea.value,
+                    };
                 }
+                updateSubmitState();
+            });
+
+            backBtn?.addEventListener('click', () => {
+                if (currentQ <= 0) return;
+                persistDraft();
+                el.dataset.currentQ = currentQ - 1;
+                this._renderNextQuestion(el, allQuestions, currentQ - 1);
             });
 
             submitBtn.addEventListener('click', async () => {
                 if (!submitBtn.classList.contains('widget-submit__btn--enabled')) return;
 
-                const currentQ = parseInt(el.dataset.currentQ || '0', 10);
                 let answer;
                 if (selected === '__write') {
                     answer = writeTextarea?.value.trim() || '';
                     if (!answer) return;
+                    answerDrafts[currentQ] = {
+                        mode: 'write',
+                        value: answer,
+                    };
                 } else {
-                    answer = getWidgetOptionLabel(allQuestions[currentQ].options[parseInt(selected)]);
+                    const selectedIndex = parseInt(selected, 10);
+                    answer = getWidgetOptionLabel(allQuestions[currentQ].options[selectedIndex]);
+                    answerDrafts[currentQ] = {
+                        mode: 'option',
+                        index: selectedIndex,
+                        value: answer,
+                    };
                 }
 
                 answers[currentQ] = answer;
@@ -3786,45 +4201,17 @@ class WidgetManager {
                     }
                 }
             });
+
+            restoreDraft();
         };
 
         wireCurrentQuestion();
     }
 
     _renderNextQuestion(el, questions, idx) {
-        const q = questions[idx];
         const body = el.querySelector('.panel-widget__body');
-        const progress = questions.length > 1 ? `Question ${idx + 1} of ${questions.length}` : '';
-
-        const optionsHtml = (q.options || []).map((opt, i) => {
-            const normalizedOpt = normalizeWidgetOption(opt);
-            return `
-            <div class="widget-option" data-index="${i}">
-                <div class="widget-option__radio"></div>
-                <div class="widget-option__text">
-                    <span class="widget-option__label">${escapeHtml(normalizedOpt.label)}</span>
-                    ${normalizedOpt.description ? `<span class="widget-option__meta">${escapeHtml(normalizedOpt.description)}</span>` : ''}
-                </div>
-            </div>
-            `;
-        }).join('');
-
-        body.innerHTML = `
-            ${progress ? `<div class="widget-question__progress">${progress}</div>` : ''}
-            <div class="widget-question__text">${escapeHtml(q.question)}</div>
-            <div class="widget-options">${optionsHtml}
-                <div class="widget-option widget-option--write" data-index="__write">
-                    <div class="widget-option__radio"></div>
-                    <span class="widget-option__label">✏️ Write your own answer</span>
-                </div>
-            </div>
-            <div class="widget-write-input">
-                <textarea placeholder="Type your answer…"></textarea>
-            </div>
-            <div class="widget-submit">
-                <button class="widget-submit__btn">Submit</button>
-            </div>
-        `;
+        if (!body) return;
+        body.innerHTML = this._renderIdeationQuestionBody(questions, idx);
 
         // Re-wire for the new question
         const widget = this.widgets.find(w => w.el === el);
@@ -5879,4 +6266,3 @@ class TaskConfigManager {
         return div.innerHTML;
     }
 }
-
